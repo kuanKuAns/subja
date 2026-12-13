@@ -1,23 +1,30 @@
-# AGENTS.md — `subja` Engineering Guidelines
+# AGENTS.md — `subja` V0.2 Engineering Guidelines
 
-`subja` is a **Japanese-first, Local-first** CLI tool for local Japanese (and English) video subtitle generation and Simplified Chinese translation (Python 3.11+, distributed via `uv` / `pipx`). All contributors and coding agents working on this repository must follow these guidelines.
+`subja` is a **Japanese-first, Local-first** tool for generating Simplified Chinese subtitles from Japanese and English video (Python 3.11+, distributed via `uv` / `pipx`). The CLI can run on its own, and the optional Web UI provides a local browser workspace. All contributors and coding agents working on this repository must follow these guidelines.
 
 ---
 
 ## 1. Dependencies & Portability
 
 - **Python & Packaging**: Python 3.11+ with standard `pyproject.toml` packaging for `uv` and `pipx`.
-- **Strict Runtime Dependencies (4 third-party packages only)**:
+- **Core CLI runtime dependencies (exactly four)**:
   1. `httpx` — HTTP calls to local Ollama native API and OpenAI-compatible endpoints;
   2. `rich` — CLI progress, status tables, and diagnostic output;
   3. `filelock` — cross-platform exclusive locking on `<video>.work/.subja.lock`;
   4. `platformdirs` — cross-platform config/cache/model directory discovery.
-  - Development dependencies are restricted to `pytest`.
+- **Optional Web UI** uses only the following direct dependencies. Development dependencies are restricted to `pytest`.
+
+  ```toml
+  [project.optional-dependencies]
+  web = ["fastapi>=0.115,<1.0", "uvicorn>=0.32,<1.0"]
+  ```
+
 - **Prohibited Dependencies & Patterns**:
   - Do NOT add `torch` / PyTorch, Transformers, or similar ML runtimes (ASR uses external `whisper-cli`; translation uses Ollama or OpenAI-compatible HTTP endpoints).
   - Do NOT add `pysubs2` (`.srt` parsing/line-count checks and `.ass` rendering must remain pure Python).
   - Do NOT add `jsonschema` (use Python 3.11 `dataclasses` with strict parsing and validation).
-  - Do NOT use Linux-only `fcntl.flock` or platform-specific GPU device probing.
+  - Do NOT use `fcntl` or platform-specific GPU device probing.
+  - Do NOT add `python-multipart`, `websockets`, a Node/npm build chain, or external CDN assets. Ship HTML, CSS, and JavaScript with the package.
   - Do NOT hardcode host-specific local paths; discover binaries, models, and fonts via CLI flags, `SUBJA_*` environment variables, `platformdirs`, or `PATH`.
 
 ---
@@ -44,8 +51,9 @@ Handles I/O, locking, atomic cache persistence, external adapters, and CLI orche
 - `adapters/whisper.py`: `whisper-cli` invocation (forbidding `-dtw`, requiring `-ojf --vad -vm`) and `--from-srt` import.
 - `adapters/ollama.py`: Ollama `/api/chat` client with optional `--unload-after` (`/api/generate` `keep_alive=0`), `httpx` exponential-backoff retries, recursive halving down to batch size 1, and clean missing-word retranslation.
 - `adapters/openai_compat.py`: OpenAI-compatible `/chat/completions` client (Cloud APIs, LM Studio, vLLM, and OpenAI-compatible gateways/proxies), `CLOUD_MAX_SPLIT_DEPTH=2`, per-batch request-copy field stripping on HTTP 400/422, and usage tracking.
-- `pipeline.py`: L1 -> L2 -> L3 -> L4 pipeline orchestration and checkpoint resume.
-- `cli.py`: `run` / `render` / `burn` / `doctor` / `clean` subcommands and redacted error output.
+- `pipeline.py`: L1 -> L2 -> L3 -> L4 pipeline orchestration, checkpoint resume, structured progress, cooperative cancellation, read-only preview, and text-only translation edits with QC.
+- `cli.py`: `run` / `render` / `burn` / `doctor` / `clean` / `web` subcommands and redacted error output. Import the Web UI only when dispatching `web`.
+- `web/` belongs to the application shell alongside `cli.py`. Dependencies are one-way (`web -> pipeline / cache / config / core`). Keep `fastapi`, `starlette`, and `uvicorn` out of top-level imports in `core/`, `pipeline.py`, `adapters/`, and `cli.py`.
 
 ---
 
@@ -54,6 +62,7 @@ Handles I/O, locking, atomic cache persistence, external adapters, and CLI orche
 - **Credential Isolation & Redaction**:
   - API keys may only be read from environment variables (`SUBJA_OPENAI_API_KEY` / `OPENAI_API_KEY`). Never add an `--api-key` CLI flag.
   - All exception messages, logs, `usage.json`, diagnostics, and persisted cache metadata must pass through `redact_secrets()` (masking `Bearer ...`, `sk-...`, and full key values).
+- **Local Web UI** defaults to a loopback binding. Preserve the Host, Origin, and `Sec-Fetch-Site` checks and confine workspace paths and media access to the configured root. Reject credential fields in request schemas and keep API key inputs out of the UI. Use DOM APIs and bundled scripts without `innerHTML`, `eval`, or inline scripts.
 - **Synthetic Fixtures Only**:
   - Tests must use synthetic, anonymized fixtures only. Never commit `.work/` directories, media files, logs, screenshots, or real credentials to the repository.
 
@@ -62,4 +71,4 @@ Handles I/O, locking, atomic cache persistence, external adapters, and CLI orche
 ## 4. Contribution Workflow
 
 - **Contract First**: Update `API_CONTRACT.md` whenever public module interfaces, cache schemas, CLI flags, or default parameters change.
-- **Verification**: Every module or behavior change must include corresponding unit or mock tests and pass `uv run pytest` offline without external services.
+- **Verification**: Every module or behavior change must include corresponding unit or mock tests and pass `uv run --no-sync pytest -v` offline without external services in a prepared environment. Web test modules use `pytest.importorskip("fastapi")` so core-only environments can run the rest of the suite offline. Include the `web` extra for a full test run.

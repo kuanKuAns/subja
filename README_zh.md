@@ -2,7 +2,7 @@
 
 [English](README.md) · [用户使用指南](USER_GUIDE.md)
 
-`subja` 是一款轻量、本地优先的 CLI，为日语视频生成经过精修排版的简体中文字幕，也支持英语视频（`--language en`）。Python 运行时仅依赖 `httpx`、`rich`、`filelock` 和 `platformdirs`。
+`subja` V0.2 是一款轻量、本地优先的日语和英语视频简体中文字幕工具。核心 CLI 仅依赖 `httpx`、`rich`、`filelock` 和 `platformdirs`。可选的 `subja[web]` 提供本地 WebUI 工作台，静态资源随包分发，零构建，搭配本地工具和模型可离线运行。
 
 - 四层断点缓存分别保存语音识别或 SRT 导入（L1）、切轴（L2）、翻译及批次检查点（L3）和导出（L4）。翻译完成后可以零模型调用快速复渲染。
 - `tight`（默认）采用较紧凑的切轴。`sentence` 先合并较长原句再翻译，译后按停顿锚点重新分条。258 组中日韩异体字归一化仅作用于简体中文导出视图，L3 保存原始译文。
@@ -10,19 +10,31 @@
 
 ## 安装与前置依赖
 
-使用 Python 3.11 或更新版本。在仓库根目录任选一种方式。
+使用 Python 3.11 或更新版本。在仓库根目录任选一种方式安装核心 CLI。
 
 ```bash
 uv tool install .
 pipx install .
-uv run subja --help
 ```
 
-前两种方式安装 `subja` 命令，`uv run subja` 则从当前检出直接运行。
+如需本地 WebUI，可用以下任一命令安装，也可直接从源码运行 `uv run --extra web subja web`。
+
+```bash
+uv tool install ".[web]"
+pipx install ".[web]"
+```
 
 - 视频处理需要 `ffmpeg` 和 `ffprobe`。压制硬字幕时，FFmpeg 需包含由 libass 提供的 `subtitles` 滤镜。
-- 本地语音识别需要 `whisper-cli`、GGML Whisper 模型与 Silero VAD 模型。将 `whisper-cli` 加入 `PATH`，模型的自动发现文件名为 `ggml-large-v3-turbo.bin` 与 `ggml-silero-v6.2.0.bin`。也可用 `SUBJA_WHISPER_MODEL`、`SUBJA_VAD_MODEL` 或 `run` 的 `--whisper-model`、`--vad-model` 指定模型路径。
+- 本地语音识别需要 `whisper-cli`、GGML Whisper 模型与 Silero VAD 模型。将 `whisper-cli` 加入 `PATH`，或用 `SUBJA_WHISPER_BIN` 指定可执行文件。将 `ggml-large-v3-turbo.bin` 和 `ggml-silero-v6.2.0.bin` 放入下表目录即可自动发现，也可用 `SUBJA_WHISPER_MODEL` 和 `SUBJA_VAD_MODEL` 指定模型文件。
 - 推荐安装 Noto Sans CJK SC 供 ASS 播放与硬字幕压制使用。回退到微软雅黑、苹方等系统黑体时，ASS 字号在分辨率缩放之外默认再乘 `0.82` 补偿字宽。
+
+| 平台 | 默认模型目录 |
+| --- | --- |
+| Linux | `~/.local/share/subja/models/`（设置了 `$XDG_DATA_HOME` 时使用该目录下的 `subja/models/`） |
+| macOS | `~/Library/Application Support/subja/models/` |
+| Windows | `%LOCALAPPDATA%\subja\subja\models\`（当前 `platformdirs` 默认行为） |
+
+Windows 上也可将模型放在 `%LOCALAPPDATA%\subja\models\`，再通过上述两个模型环境变量指定文件。
 
 ## 推荐本地模型与快速开始
 
@@ -49,7 +61,7 @@ export SUBJA_MODEL=qwen4:35b-a3b
 subja run demo.mp4 --model qwen4:35b-a3b --mode sentence --batch-size 5 --unload-after
 ```
 
-## 五个命令
+## 六个命令
 
 ```bash
 subja doctor --json
@@ -57,9 +69,19 @@ subja run demo.mp4 --model qwen4:35b-a3b
 subja render demo.mp4 --style cc_box --srt-format bilingual
 subja burn demo.mp4 --ass demo.ass --out demo_hardsub.mp4
 subja clean demo.mp4 --layer l3 --dry-run
+subja web --root ./videos
 ```
 
 `run` 默认生成 `demo.zh.srt`、`demo.bilingual.srt` 和 `demo.ass`，并在 `demo.mp4.work/` 保存检查点。加 `--burn` 可在同一次运行中压制硬字幕。`render` 复用译文。确认删除 L3 及下游 L4 缓存时，去掉 `clean` 示例中的 `--dry-run` 并按提示确认。
+
+## 本地 WebUI
+
+运行 `subja web --root <DIR>`，在浏览器中访问指定目录里的本地文件。服务默认仅监听回环地址 `127.0.0.1:8765`。省略 `--port` 时，端口被占用会逐个尝试后续端口，最远到 `8784`。本机使用时保留默认监听地址。
+
+- 在页面执行环境体检，自动探测本地 Ollama 模型，将翻译和压制提交至串行队列，并通过 SSE 查看进度。取消时，FFmpeg 与 Whisper 子进程通常在数秒内退出，正在进行的翻译请求则要等到请求或批次边界。
+- 在 HTML5 视频上实时预览 `default` 和 `cc_box` 双预设，在线行内改字并查看更新后的 QC。可零模型重渲染导出、压制硬字幕，也可先预览缓存清理范围再确认删除。
+
+WebUI 静态资源纯本地加载，无外链 CDN，也没有 API Key 输入框。OpenAI 兼容密钥由服务进程从环境变量读取。使用远程翻译端点时需要联网。
 
 ## 导入已校对的 SRT
 

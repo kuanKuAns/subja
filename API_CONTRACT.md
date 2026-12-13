@@ -1,6 +1,6 @@
-# API_CONTRACT.md — `subja` V0.1 接口契约与参数规范
+# API_CONTRACT.md — `subja` V0.2 接口契约与参数规范
 
-本文档记录 `subja` V0.1 的内部数据 Schema、`<video>.work/` 四层缓存规范、5 个 CLI 子命令接口与核心参数规范。
+本文档记录 `subja` V0.2 的内部数据 Schema、`<video>.work/` 四层缓存、6 个 CLI 子命令、流水线及可选本地 WebUI 的 HTTP 接口。ASS 视觉预设为 `default` 与 `cc_box`。
 
 ---
 
@@ -166,7 +166,7 @@ class TranslatedUnit:
 
 ---
 
-## 4. 5 个 CLI 子命令完整参数契约（`subja`）
+## 4. 6 个 CLI 子命令完整参数契约（`subja`）
 
 全局禁止通过命令行参数传入 API Key（如 `--api-key`）；OpenAI 兼容密钥仅从环境变量 `SUBJA_OPENAI_API_KEY`（回退 `OPENAI_API_KEY`）读取。
 
@@ -189,7 +189,7 @@ class TranslatedUnit:
 | `--unload-after` | `flag` | `False` | 仅 Ollama：完成后发送 `keep_alive=0` 卸载模型 |
 | `--glossary` | `Path` | `None` | JSON 术语表（最多 40 条） |
 | `--asr-prompt` | `str` | `None` | Whisper 短词表提示（清洗并截断） |
-| `--whisper-bin` | `Path` | 自动发现 `whisper-cli` / `SUBJA_WHISPER_BIN` | `whisper-cli` 可执行路径 |
+| `--whisper-bin` | `Path` | `SUBJA_WHISPER_BIN`，回退到 `PATH` 中的 `whisper-cli` | `whisper-cli` 可执行路径 |
 | `--whisper-model` | `Path` | `SUBJA_WHISPER_MODEL` / `platformdirs` | Whisper GGML 模型文件 |
 | `--vad-model` | `Path` | `SUBJA_VAD_MODEL` / `platformdirs` | Silero VAD GGML 模型文件 |
 | `--threads` | `int`（`>= 1`） | `4` | Whisper 解码线程数 `-t` |
@@ -235,6 +235,17 @@ class TranslatedUnit:
 - `--layer {l1,l2,l3,l4,all}` 默认 `l4`。选定层及下游层一并清理。`--layer all` 保留顶层 manifest 和锁，`--all` 则移除整个工作目录。
 - `--work-dir` 覆盖工作目录，默认按输入路径推断。`--dry-run` 预览待删路径，`--yes` 跳过交互确认。`--all`、`--dry-run`、`--yes` 默认关闭。
 
+### 4.6 `subja web`
+
+启动本地工作台。仅在派发此子命令时检查 FastAPI、Uvicorn 并导入 `subja.web.server`。所需模块无法导入时，退出码为 `1`，并提示使用包含 Web 服务器的版本及安装 `[web]` 可选依赖，例如 `uv tool install ".[web]"`。
+
+| 参数 | 类型 | 默认值与行为 |
+| --- | --- | --- |
+| `--host` | `str` | `127.0.0.1`（回环）。显式传入的地址交给绑定逻辑及 Uvicorn（参见 §9.3）。 |
+| `--port` | `int`（`1..65535`） | 省略时从 `8765` 开始，在地址占用时逐个试到 `8784`，使用第一个可绑定的端口。显式指定时仅尝试该端口。端口全部占用或遇到其他绑定错误时退出码为 `1`。 |
+| `--root` | `Path` | 当前工作目录。解析后的路径必须是已存在的目录。 |
+| `--no-open` | `flag` | 默认尝试自动打开浏览器。设定后仅启动服务。 |
+
 ---
 
 ## 5. 核心参数规范
@@ -254,7 +265,7 @@ class TranslatedUnit:
 - **Whisper 解码参数**：
   - `ja`：`['-t', str(threads), '-ml', '0', '-ojf', '--vad', '-vm', <silero_vad_model>]`
   - `en`：`['-t', str(threads), '-ml', '60', '-sow', '-ojf', '--vad', '-vm', <silero_vad_model>]`
-  - **严禁默认传 `-dtw`**（若配置中出现 `-dtw` 直接报错拦截）。
+  - 命令由适配器组装，固定使用上述时间戳和 VAD 参数。
   - **ASR Prompt 清洗**：去 URL，压缩控制字符与空白，`ja` 上限 `80` 字符、`en` 上限 `120` 字符，去除首尾标点。
 - **全局时间轴还原与前导拉伸钳位**：
   - 必须解析 `whisper.log` 中的 `vad_segment_info: orig_start: ..., orig_end: ..., vad_start: ..., vad_end: ...` 构建 `vad_map`；
@@ -279,7 +290,7 @@ class TranslatedUnit:
   - 白名单：`STANDARD_ACRONYMS`（97 个常见影视/娱乐/科技与 IT 缩写）`∪` 当前句 `source_text` 中的英文单词 `∪` 术语表 `src`/`dst` 中的英文单词；
   - 正则 `ENGLISH_WORD = r'(?<![A-Za-z0-9])[A-Za-z]{3,}(?![A-Za-z0-9])'` 命中白名单外英文即视为漏词；
   - **净重译**：仅抽取命中索引对应的原文条目（**不携带上一轮错误译稿**），以 `temperature=0.05` 单独重译一次；仅当新译文的漏词数量严格小于初稿时才采纳替换。
-- **可选卸载**：仅当用户显式开启 `--unload-after` 时，在 `finally` 中向 `POST /api/generate` 发送 `{"model": model, "keep_alive": 0}`（`timeout=30s`）。
+- **可选卸载**：用户显式开启 `--unload-after` 且取消事件未置位时，在 `finally` 中向 `POST /api/generate` 发送 `{"model": model, "keep_alive": 0}`（`timeout=30s`）。
 
 ### 5.4 OpenAI 兼容翻译客户端（`adapters/openai_compat.py`）
 适用于云端 API、LM Studio、vLLM 或其他 OpenAI 兼容本地网关/代理服务（`POST /chat/completions`，`timeout=120s`）：
@@ -370,20 +381,83 @@ class TranslatedUnit:
 
 - `config` 提供 `resolve_model(model=None, *, backend="ollama")`、`resolve_ollama_url(url=None)`、`resolve_openai_base_url(url=None)` 与 `get_openai_api_key()`。显式值优先于环境变量，OpenAI 兼容本地服务可在无密钥时调用。Base URL 支持 HTTP(S) 和可选路径前缀。统一用 `redact_secrets(text, secrets=())` 屏蔽 Bearer 凭据、`sk-…` 与显式及已配置的密钥。
 - `resolve_executable(name, override=None)`、`resolve_whisper_bin(override=None)`、`resolve_whisper_model(override=None)` 与 `resolve_vad_model(override=None)` 返回可用路径，未命中时抛出 `ConfigError`。模型自动探测 `platformdirs` 的用户数据及缓存目录下的 `models/`，使用 `ggml-large-v3-turbo.bin` 和 `ggml-silero-v6.2.0.bin`。 `detect_cjk_font(preferred=None)` 返回 `(font_name, scale)`。
-- `media.probe_media(path, *, ffprobe="ffprobe") -> MediaInfo` 返回 `duration_ms`、`width`、`height` 与 `audio_tracks`（索引、编码、声道、采样率与语言），纯音频分辨率为 `0 × 0`。 `extract_audio_wav(source, output, *, ffmpeg="ffmpeg") -> Path`、`check_subtitles_filter(*, ffmpeg="ffmpeg") -> bool`、`burn_subtitles(source, subtitles, output, *, ffmpeg="ffmpeg", ffprobe="ffprobe", crf=23, preset="veryfast", threads=0, audio_codec="aac") -> Path` 处理本地文件。压制支持无音轨视频。进程及校验失败抛出 `MediaError`。
-- `whisper.run_whisper_asr(audio, work_dir, *, language="ja", whisper_bin=None, whisper_model=None, vad_model=None, threads=4, prompt=None, duration_ms=None) -> AsrDocument` 接受 `WorkDir` 或工作目录路径，采集 L1 原生 JSON 与日志，由调用方提交标准 ASR 缓存。 `import_from_srt(path, *, language="ja", duration_ms=None) -> AsrDocument` 保留原 cue 时间，拒绝重叠或乱序，使用 `imported_srt`。适配器失败抛出 `WhisperError`。
-- 两个翻译模块均提供 `translate(sources, *, model=None, base_url=None, batch_size=None, glossary=None, work_dir=None, binding_hash=None, transport=None) -> tuple[TranslatedUnit, ...]`。语种与模式取自 `SourceUnit`，可注入 HTTPX transport。Ollama 另接收 `num_ctx=8192`（最低 6144）、`unload_after=False`，OpenAI 另接收 `reasoning_effort=""`。一次常规请求最多三次尝试，净重译仅尝试一次并按漏词减少量决定是否采纳。
+- `media.probe_media(path, *, ffprobe="ffprobe") -> MediaInfo` 返回 `duration_ms`、`width`、`height` 与 `audio_tracks`（索引、编码、声道、采样率与语言），纯音频分辨率为 `0 × 0`。 `extract_audio_wav(source, output, *, ffmpeg="ffmpeg", cancel_event=None) -> Path`、`check_subtitles_filter(*, ffmpeg="ffmpeg") -> bool`、`burn_subtitles(source, subtitles, output, *, ffmpeg="ffmpeg", ffprobe="ffprobe", crf=23, preset="veryfast", threads=0, audio_codec="aac", cancel_event=None) -> Path` 处理本地文件。压制支持无音轨视频。进程及校验失败抛出 `MediaError`。
+- `whisper.run_whisper_asr(audio, work_dir, *, language="ja", whisper_bin=None, whisper_model=None, vad_model=None, threads=4, prompt=None, duration_ms=None, cancel_event=None) -> AsrDocument` 接受 `WorkDir` 或工作目录路径，采集 L1 原生 JSON 与日志，由调用方提交标准 ASR 缓存。 `import_from_srt(path, *, language="ja", duration_ms=None) -> AsrDocument` 保留原 cue 时间，拒绝重叠或乱序，使用 `imported_srt`。适配器失败抛出 `WhisperError`。
+- 两个翻译模块均提供 `translate(sources, *, model=None, base_url=None, batch_size=None, glossary=None, work_dir=None, binding_hash=None, transport=None, on_batch_progress=None, cancel_event=None) -> tuple[TranslatedUnit, ...]`。语种与模式取自 `SourceUnit`，可注入 HTTPX transport。Ollama 另接收 `num_ctx=8192`（最低 6144）、`unload_after=False`，OpenAI 另接收 `reasoning_effort=""`。一次常规请求最多三次尝试，净重译仅尝试一次并按漏词减少量决定是否采纳。
 - 持久化翻译时须同时提供 `WorkDir` 和 L3 binding hash。调用方持有 `WorkDir.lock()` 并负责最终提交 `translated.json`。适配器校验批次范围及源条目对齐，复用对应缓存，每个原始批次完成后原子落盘。OpenAI 使用 `usage.json` 记录本次调用的请求、重试、拆批次数及 Token 汇总，含失败前已发生的请求。翻译请求或缓存处理失败抛出脱敏后的 `TranslationError`。
+
+- `on_batch_progress: Callable[[int, int, bool, str], None] | None` 在每个原始批次完成或从缓存恢复后收到 `(completed, total, cache_hit, message)`。计数按原始批次统计，折半子请求不单独计数。
+- 适配器的 `cancel_event` 为可选的 `threading.Event`。翻译在请求、重试等待及批次边界检查，取消时抛出 `TranslationCancelledError(TranslationError)`。已发出的同步 HTTP 请求仍受原请求的超时约束，已落盘批次可供续跑。
+- 提取音频、压制及 Whisper 识别传入取消事件时，子进程以最多 `0.1s` 的等待间隔轮询。取消时尝试终止进程，等待最多 `2s` 后强制结束并回收。各适配器清理本次暂存目录。媒体操作抛出 `MediaCancelledError(MediaError)`，识别抛出 `WhisperCancelledError(WhisperError)`。公开的 `probe_media()` 与 `check_subtitles_filter()` 签名无取消参数，压制内部的探测和校验会收到取消事件。
 
 ---
 
 ## 8. 流水线与命令入口
 
-- `pipeline.run_pipeline(input_path: str | Path | None = None, *, language="ja", mode="tight", backend="ollama", model=None, ollama_url=None, openai_base_url=None, batch_size=None, reasoning_effort="", unload_after=False, glossary=None, asr_prompt=None, whisper_bin=None, whisper_model=None, vad_model=None, threads=4, from_srt=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None, work_dir=None, burn=False, force_asr=False, force_translate=False, progress: Callable[[str], None] | None = None) -> PipelineResult` 执行 §4.1。结果包含 `work_dir`、`outputs`、`reused_layers` 和可选 `burned_video`。指定视频路径并通过 `--from-srt` 导入时，沿用该视频的工作目录。视频不存在时仍可导出字幕。SRT 导入的 ASR 缓存与视频分辨率独立绑定，顶层 manifest 记录导入路径以防复渲染覆盖原字幕。Whisper 文件标识使用实际路径、大小与修改时间。
-- `pipeline.render_pipeline(input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None) -> PipelineResult` 执行 §4.2。直接指定工作目录时，输出名与默认输出位置取自顶层 manifest 的输入路径。复渲染要求顶层 manifest 中的 L3 绑定与完整、有效的译文缓存匹配。
-- `pipeline.burn_pipeline(video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast", threads=0, audio_codec="aac") -> Path` 执行 §4.3，编码参数转交 `media.burn_subtitles()`。
+- `ProgressEvent(stage: str, current: int, total: int, cache_hit: bool = False, message: str = "")` 是冻结的 dataclass。`on_progress: Callable[[ProgressEvent], None] | None` 接收阶段 `l1_asr`、`l2_segment`、`l3_translate`、`l4_render` 或 `burn` 的事件。L3 按原始批次计数，提取音频、执行 Whisper 和压制的开始事件使用 `0/0`。消息经过脱敏。`run_pipeline()` 的字符串回调 `progress` 仍可用。
+- `run_pipeline()`、`render_pipeline()` 和 `burn_pipeline()` 接受可选 `cancel_event: threading.Event | None`。流水线在阶段边界检查取消，并将适配器取消转换成 `PipelineCancelledError(PipelineError)`。执行中的 `run_pipeline()` 中断后将 manifest 标记为 `incomplete`。已提交的缓存层和批次仍可按原绑定复用。
+- `pipeline.preview_render_pipeline(input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None) -> dict[str, Any]` 在现有工作目录锁下读取已提交的 L3、匹配的 L2 和 QC，在内存中按导出规则排版，零模型调用和零字幕导出。返回 `units`（原始 L3 条目）、`rows`（`id`、`start_ms`、`end_ms`、`zh_text`、`source_text`、`lines`、`max_line_chars`、映射到 L3 的 `source_indices`）、`stats`（`cue_count`、`max_line_chars`、`two_line_ratio`、`three_line_count`）、`resolution`、`style`、`srt_format`、`mode`、`max_cue_chars`、`font` 和可空的 `qc`。
+- `pipeline.update_translations_pipeline(input_path: str | Path, edits: Mapping[int, str], *, work_dir=None) -> dict[str, Any]` 在入口锁和工作目录锁内按现有零基索引替换非空白译文。保留条数、ID、时间轴、原文、锚点、L3 绑定及源摘要。原子写入译文、更新 L3 manifest 条目，并重算译文 QC，合并原有 `ASR_*` 告警。后续写入失败时恢复原译文及已更新的 manifest。返回 `unit_count`、`updated_count` 和 `qc`。更新导出成品可另行调用 `render_pipeline()`。
+- `pipeline.run_pipeline(input_path: str | Path | None = None, *, language="ja", mode="tight", backend="ollama", model=None, ollama_url=None, openai_base_url=None, batch_size=None, reasoning_effort="", unload_after=False, glossary=None, asr_prompt=None, whisper_bin=None, whisper_model=None, vad_model=None, threads=4, from_srt=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None, work_dir=None, burn=False, force_asr=False, force_translate=False, progress: Callable[[str], None] | None = None, on_progress=None, cancel_event=None) -> PipelineResult` 执行 §4.1。结果包含 `work_dir`、`outputs`、`reused_layers` 和可选 `burned_video`。指定视频路径并通过 `--from-srt` 导入时，沿用该视频的工作目录。视频不存在时仍可导出字幕。SRT 导入的 ASR 缓存与视频分辨率独立绑定，顶层 manifest 记录导入路径以防复渲染覆盖原字幕。Whisper 文件标识使用实际路径、大小与修改时间。
+- `pipeline.render_pipeline(input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None, on_progress=None, cancel_event=None) -> PipelineResult` 执行 §4.2。直接指定工作目录时，输出名与默认输出位置取自顶层 manifest 的输入路径，缺失时从工作目录名去掉 `.work` 推断。复渲染要求顶层 manifest 中的 L3 绑定与完整、有效的译文缓存匹配。
+- `pipeline.burn_pipeline(video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast", threads=0, audio_codec="aac", on_progress=None, cancel_event=None) -> Path` 执行 §4.3，编码参数转交 `media.burn_subtitles()`。
 - `pipeline.run_doctor(*, ollama_url=None, openai_base_url=None, whisper_bin=None) -> dict` 通过 Ollama `/api/tags` 与 OpenAI 兼容 `/models` 检查连通性，并报告环境变量是否存在。
 - `pipeline.clean_work_dir(input_path: str | Path, *, work_dir=None, layer="l4", all=False, dry_run=False, yes=False, confirm: Callable[[list[Path]], bool] | None = None) -> list[Path]` 从选定层级清理至 L4。`layer="all"` 保留顶层 manifest 和锁，`all=True` 移除工作目录。清理前校验目录和 manifest，拒绝符号链接，整目录清理还会拒绝含无关文件的目录。删除前须提供 `yes=True` 或通过确认回调。`dry_run=True` 返回计划路径。工作目录外的成品保留。工作目录旁的 `.<work-dir-name>.subja.lock` 序列化进入工作目录和整目录清理，以便安全删除内部锁。
 - `cli.build_parser() -> argparse.ArgumentParser` 和 `cli.main(argv: list[str] | None = None) -> int` 暴露 §4 命令。成功返回 0，业务失败返回 1，参数错误返回 2，中断返回 130。非交互删除须使用 `--yes`。
 - 两个后端的 `usage.json` 统计本次翻译调用的请求、重试、拆批和可用 Token 信息。重新执行命中 L3 时保留已有报告。
 - `config.available_cjk_fonts() -> list[str]` 返回匹配跨平台回退列表的已安装字体。`config.detect_cjk_font(preferred=None, *, available_fonts=None)` 可接受已探测的字体列表，供 `doctor` 同时报告已安装的候选字体、实际采用的字体和缩放系数。
+
+---
+
+## 9. `subja.web` 本地 WebUI API 与安全契约
+
+`create_app(*, root, host="127.0.0.1", port=8765, static_dir=None, job_manager=None, ollama_transport=None) -> FastAPI` 创建应用。`root` 必须是已存在的目录。应用生命周期管理任务队列，静态资源默认来自随包分发的 `subja/web/static/`。
+
+### 9.1 路由、请求与状态码
+
+表中列出各路由的业务状态码。所有 `/api/*` 路由还会统一拒绝不合规的请求头（`403`）和凭据查询参数（`422`）。请求验证失败返回 `422`，方法不匹配返回 `405`，未预期的服务端异常返回 `500`。业务错误包含脱敏的 `detail`，请求校验错误仅保留 `type`、`loc`、`msg`。
+
+| 方法与路由 | 参数或请求体 | 响应 |
+| --- | --- | --- |
+| `GET /` | 无 | `200`，工作台 HTML。首页资源缺失或不安全时返回最小 HTML 页面。 |
+| `GET /static/{asset_path:path}` | 静态资源相对路径 | `200`，HTML、CSS、JS 或 SVG，并带 `Cache-Control: no-cache` 与 `X-Content-Type-Options: nosniff`。不安全路径或悬空链接 `403`，资源缺失或类型不支持 `404`。范围请求由 Starlette 文件响应处理（`206`、`400`、`416`）。 |
+| `GET /api/health` | 无 | `200`，`{status, version, root_name}`。 |
+| `GET /api/doctor` | 可选查询参数 `ollama_url`、`openai_base_url` | `200`，脱敏诊断及后端连通性。OpenAI 端点覆写不合规 `400`。 |
+| `GET /api/ollama/models` | 可选查询参数 `ollama_url` | `200`，`{reachable, models, recommended, configured_model, error}`。探测失败以 `reachable: false` 表示。URL 配置非法 `400`。 |
+| `GET /api/files` | 查询参数 `path=""`，空值代表根目录 | `200`，`{path, entries}`，包含目录、工作目录、支持的视频及 SRT/ASS/JSON 文件。目标非目录 `400`，路径不安全 `403`，目标缺失 `404`。 |
+| `GET /api/workspace` | 必填查询参数 `path` | `200`，`{target_path, work_dir, exists, manifest, layers, qc, usage, outputs, media_id, media_url}`。接受视频、SRT 或 `.work` 目录，工作目录缺失时可返回 `exists: false`。目标类型或缓存无效 `400`，路径不安全 `403`，目标缺失 `404`。 |
+| `POST /api/workspace/preview` | `PreviewRequest` | `200`，流水线预览结果。L3 或选项无效 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
+| `PATCH /api/workspace/translations` | `UpdateTranslationsRequest` | `200`，`{unit_count, updated_count, qc}`。L3 无效或索引越界 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
+| `POST /api/workspace/render` | `RenderRequest` | `200`，`{work_dir, outputs, reused_layers, burned_video}`，路径相对工作区。L3 或选项无效 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
+| `POST /api/workspace/clean` | `CleanRequest` | `200`，`{paths, dry_run}`。未确认删除、工作目录或缓存无效 `400`，路径不安全 `403`，输入目标缺失 `404`，工作目录锁占用 `409`。 |
+| `GET /api/media/{media_id}` | 媒体 ID，可选 `Range` 请求头 | `200` 全文件流或 `206` 单段字节流。路径重新检查失败 `403`，未知或已失效 ID `404`，无效或不可满足的范围 `416`。 |
+| `GET /api/jobs` | 无 | `200`，任务快照列表，最新提交的任务在前。 |
+| `POST /api/jobs/run` | `RunJobRequest` | `202`，排队快照。提交时输入或配置无效 `400`，路径不安全 `403`，文件缺失 `404`。执行错误记录在终态快照。 |
+| `POST /api/jobs/burn` | `BurnJobRequest` | `202`，排队快照。提交时输入无效 `400`，路径不安全 `403`，文件缺失 `404`。执行错误记录在终态快照。 |
+| `GET /api/jobs/{job_id}` | 任务 ID | `200`，任务快照。未知 ID `404`。 |
+| `POST /api/jobs/{job_id}/cancel` | 任务 ID，空请求体或空 JSON 对象 | `200`，当前任务快照。未知 ID `404`。 |
+| `GET /api/jobs/{job_id}/events` | 任务 ID | `200`，`text/event-stream`。未知 ID `404`。 |
+
+### 9.2 JSON 请求模型
+
+所有请求模型均使用 Pydantic `extra="forbid"`，没有凭据字段。未给出默认值的可选字段默认为 `null`。数值和布尔参数采用严格整数及布尔类型。
+
+- **通用渲染参数**包括 `srt_format=both`（`zh / bilingual / both`）、`style=default`（`default / cc_box`）、`margin_v`（`0..300`）、`font`、`max_cue_chars`（`>=1`）和 `resolution`（受支持的 `WxH`）。省略可选值时使用 CLI 对应的渲染默认逻辑。
+- **`RunJobRequest`** 接受通用渲染参数，至少提供一个非空白的 `input_path` 或 `from_srt`。其他字段为 `language=ja`、`mode=tight`、`backend=ollama`、`model`、`ollama_url`、`openai_base_url`、`batch_size`（`1..50`）、`reasoning_effort=""`、`unload_after=false`、`glossary_path`（`.json` 文件）、`asr_prompt`、`threads=4`（`>=1`）、`out_dir`、`burn=false`、`force_asr=false`、`force_translate=false`。翻译选项与 CLI 同义。
+- **`BurnJobRequest`** 要求非空白 `video_path`，另有可选 `ass_path`、`out_path` 和编码参数 `crf=23`（`0..51`）、`preset=veryfast`、`threads=0`（`>=0`）、`audio_codec=aac`。省略字幕或输出路径时采用 CLI 的推断规则。
+- **`PreviewRequest`** 与 **`RenderRequest`** 需要非空白 `target_path`，接受通用渲染参数。`RenderRequest` 另接受 `out_dir`。
+- **`UpdateTranslationsRequest`** 需要非空白 `target_path` 和非空 `edits` 对象。键是零基 L3 条目索引，用十进制字符串表示，转换为整数后须唯一。值为非空白译文。
+- **`CleanRequest`** 需要非空白 `target_path`，另有 `layer=l4`（`l1 / l2 / l3 / l4 / all`）、`all=false`、`dry_run=true`、`confirm=false`。实际删除须同时传入 `dry_run=false` 和 `confirm=true`。
+- **`CancelRequest`** 没有可设置的字段。
+
+### 9.3 本地绑定、路径与凭据
+
+- CLI 默认绑定 `127.0.0.1`。显式 `--host` 可改变监听范围。`/api/*` 要求恰有一个 `Host` 头，主机名须为 `127.0.0.1`、`localhost`、`::1` 或显式配置的非通配主机。对 `POST / PUT / PATCH / DELETE` 同时拒绝 `Sec-Fetch-Site: cross-site`，存在 `Origin` 时须为单一的 `http://<allowed-host>[:port]`。主机名与 Origin 检查均不比较端口。拒绝时返回 `403`。
+- `PathJail` 仅接受工作区相对路径，拒绝绝对路径、Windows 盘符、`..` 路径分量和 NUL 字符。解析链接时逐段检查越界，写入前也检查相关缓存、暂存路径和输出目标。静态资源受独立资源目录限制，另检查残余 URL 编码。工作区摘要、输出路径与错误信息避免暴露宿主机绝对路径。
+- `MediaRegistry` 在查询工作区时为获准视频注册进程内不透明 ID。视频流每次重新检查路径，只接受已注册 ID。`Accept-Ranges: bytes` 表示支持单一开放、闭合或后缀范围。`206` 带 `Content-Range: bytes start-end/size` 和对应的 `Content-Length`，`416` 带 `Content-Range: bytes */size`。
+- 查询参数名 `api_key`、`openai_api_key`、`token` 及等价大小写、连字符写法会被拒绝。密钥仅从服务进程的 `SUBJA_OPENAI_API_KEY` 或 `OPENAI_API_KEY` 读取。配置密钥后，OpenAI 兼容的显式端点覆写必须与环境配置解析出的端点一致。
+
+### 9.4 串行任务与 SSE
+
+- `JobManager` 在单个后台线程按提交顺序运行 `run` 和 `burn` 任务。快照包括 `job_id`、`kind`、`status`、`target`、`created_at`、`started_at`、`finished_at`、`stage`、`current`、`total`、`cache_hit`、`message`、`result` 和 `error`。状态为 `queued`、`running`、`completed`、`failed` 或 `cancelled`。排队任务立即取消。取消运行中任务会设置事件，流水线收到取消后更新终态。取消已终结的任务返回现有快照。
+- SSE 帧包含 `event: progress` 或 `event: done` 和 `data: <JSON 任务快照>`，以空行结束。连接建立时重放该任务最近最多 128 条事件，随后发送实时事件。排队、开始及阶段更新发送 `progress`，终态发送 `done` 并结束事件流。连接携带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`。

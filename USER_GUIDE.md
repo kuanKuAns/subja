@@ -1,8 +1,8 @@
-# USER_GUIDE.md — `subja` V0.1 用户使用指南
+# USER_GUIDE.md — `subja` V0.2 用户使用指南
 
 [中文首页](README_zh.md) · [English README](README.md)
 
-`subja` 是一个 **Japanese-first、Local-first** 的本地日语（亦支持英语）视频字幕生成与简体中文翻译 CLI 工具，基于 Python 3.11+ 构建，支持 `uv` / `pipx` 安装分发。
+`subja` V0.2 是一款本地优先的日语和英语视频简体中文字幕工具，基于 Python 3.11+ 构建，支持 `uv` / `pipx` 安装。核心 CLI 可独立使用，可选的 `subja[web]` 提供本地浏览器工作台。
 
 ---
 
@@ -24,6 +24,16 @@
 3. **翻译后端（二选一）**：
    - **本地 Ollama**（默认）。安装 Ollama 后，按 §1.3 配置本地翻译模型。
    - **OpenAI 兼容接口**：任意提供 `/chat/completions` 的云端 API、LM Studio 或实验性本地推理服务。
+
+将两份模型放入对应平台的用户数据目录即可自动发现。程序也会检查 `platformdirs` 用户缓存目录下的 `models/`。
+
+| 平台 | 用户数据目录下的 `models/` |
+| --- | --- |
+| Linux | `~/.local/share/subja/models/`（若设置 `$XDG_DATA_HOME`，则为 `$XDG_DATA_HOME/subja/models/`） |
+| macOS | `~/Library/Application Support/subja/models/` |
+| Windows | `%LOCALAPPDATA%\subja\subja\models\`（当前 `platformdirs` 默认行为） |
+
+可通过 `SUBJA_WHISPER_MODEL` 和 `SUBJA_VAD_MODEL` 指定模型文件，例如 Windows 上存放在 `%LOCALAPPDATA%\subja\models\` 时。CLI 也可用 `--whisper-model` 和 `--vad-model` 覆写。仅导入已校对的 `.srt` 时，无需安装 `whisper-cli` 或这两份模型。
 
 ### 1.2 安装 `subja`
 在仓库根目录中，可用 `uv` 或 `pipx` 从当前检出安装，也可直接运行：
@@ -83,10 +93,24 @@ export SUBJA_MODEL=qwen4:35b-a3b
   ```bash
   sudo systemctl daemon-reload && sudo systemctl restart ollama
   ```
-- **命令行临时启动（Linux / macOS）**：
+- **Linux 终端临时启动**（先停止已运行的 Ollama 服务）：
   ```bash
   LLAMA_ARG_CACHE_RAM=0 ollama serve
   ```
+- **macOS 图形应用**：完全退出 Ollama，在终端设置环境变量，再重新打开 Ollama。
+  ```bash
+  launchctl setenv LLAMA_ARG_CACHE_RAM 0
+  ```
+  如果直接从命令行启动，请先退出已运行的 Ollama，再执行：
+  ```bash
+  LLAMA_ARG_CACHE_RAM=0 ollama serve
+  ```
+- **Windows**：完全退出 Ollama（包括托盘进程），在 PowerShell 中设置变量并从同一窗口启动：
+  ```powershell
+  $env:LLAMA_ARG_CACHE_RAM = "0"
+  ollama serve
+  ```
+  若常用图形应用，可在 Windows 的「环境变量」设置中添加值为 `0` 的 `LLAMA_ARG_CACHE_RAM` 用户或系统变量，然后重启 Ollama。
 - 如果你机器内存特别紧张，建议在 `subja run` 时加上 `--unload-after`，翻译完成后自动向 Ollama 发送卸载指令释放显存/内存。
 - `subja doctor` 的 `cache_ram_disabled` 取自当前终端启动的 `subja` 进程。使用 systemd 时，请在 Ollama 服务配置中核对该变量。
 - 模型由 CPU 和 GPU 共同运行时，建议在 `sentence` 模式下把 `--batch-size` 降至 4–6，减少 180 秒请求超时与重试。续跑时沿用同一批大小，以复用已完成批次。
@@ -190,11 +214,36 @@ subja clean demo.mp4 --layer l3
 subja clean demo.mp4 --all
 ```
 
+### 3.6 `web`：本地 WebUI 工作台
+
+在源码仓库根目录选择一种方式安装包含 WebUI 的 `subja[web]`：
+
+```bash
+uv tool install ".[web]"
+pipx install ".[web]"
+```
+
+安装后执行 `subja web --root ./videos`，也可直接从源码启动 `uv run --extra web subja web --root ./videos`。示例中的 `./videos` 必须是已存在的目录。
+
+| 参数 | 行为 |
+| --- | --- |
+| `--root <DIR>` | 指定工作区根目录，省略时使用当前目录。页面中的输入、缓存与输出路径限定在此目录内。 |
+| `--host <HOST>` | 默认 `127.0.0.1`，仅监听本机回环。仅在本机使用时请保留默认值。 |
+| `--port <PORT>` | 省略时从 `8765` 开始，遇到占用逐个尝试，最远到 `8784`。显式指定 `1..65535` 内的端口时只尝试该端口。 |
+| `--no-open` | 禁止自动打开浏览器，可手动访问实际监听地址。 |
+
+1. **浏览文件并检查环境。** 在文件页选择视频、已校对 SRT，或已有的 `.work` 目录。环境体检显示媒体工具、Whisper、字体和翻译后端的状态，Ollama 模型列表会从本机服务读取。
+2. **新建翻译任务。** 选择输入、语种、切轴模式、后端和模型，提交到串行队列。通过 SSE 查看阶段与批次进度，也可取消排队或运行中的任务。运行中取消会通知流水线，FFmpeg 和 Whisper 通常在数秒内退出，已发出的翻译请求需等到请求或批次边界。用相同输入和翻译选项重新提交、关闭强制重跑开关，即可复用已经完成的缓存和批次。
+3. **预览和校订。** 打开已有 L3 译文的工作区，选择 `default` 或 `cc_box`，调整边距、字体或每条字幕字符数，在 HTML5 视频上实时预览。行内校订只编辑译文，保存后重算译文 QC。用 `Ctrl/Cmd+S` 保存修改。焦点离开表单等交互控件后，用 `Space` 播放或暂停。
+4. **导出、压制和清理。** 用当前预览设置零模型重渲染 SRT/ASS，或提交硬字幕压制任务。清理时先选层级并预览路径，再确认删除。工作目录外的成品会保留。
+
+静态资源随包提供，无需构建或访问外链 CDN。WebUI 没有 API Key 输入框。若使用需要认证的 OpenAI 兼容端点，在启动 WebUI 前为服务进程设置 `SUBJA_OPENAI_API_KEY`（回退 `OPENAI_API_KEY`），并用 `SUBJA_OPENAI_BASE_URL` 配置与密钥对应的端点。诊断只显示密钥配置状态。
+
 ---
 
 ## 4. 术语表（Glossary）JSON 格式
 
-术语表为 UTF-8 JSON 数组，**V0.1 上限 40 条**（`src <= 64` 字符，`dst <= 64` 字符，可选 `note <= 40` 字符）：
+术语表为 UTF-8 JSON 数组，**V0.2 上限 40 条**（`src <= 64` 字符，`dst <= 64` 字符，可选 `note <= 40` 字符）：
 
 ```json
 [
