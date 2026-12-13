@@ -1,0 +1,89 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Test / lint / type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Virtual environments & uv caches (keep uv.lock tracked)
+.venv/
+venv/
+ENV/
+env/
+.uv-cache/
+
+# Subja work directories, cross-platform locks, and atomic temp files
+*.work/
+.work/
+*.tmp
+*.tmp.*
+*.part.*
+*.lock
+!uv.lock
+
+# Media, model weights, and generated subtitle artifacts
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.flv
+*.ts
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.aac
+*.ogg
+*.srt
+*.ass
+*.ssa
+*.vtt
+*.bin
+*.gguf
+
+# Allow tiny synthetic test fixtures to be tracked
+!tests/fixtures/
+!tests/fixtures/**
+
+# Environment secrets & local overrides
+.env
+.env.*
+!.env.example
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

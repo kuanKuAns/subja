@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "subja"
+version = "0.1.0"
+description = "Japanese-first, local-first video subtitle generator and translator CLI"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "kuanKuAns", email = "51492332+kuanKuAns@users.noreply.github.com" },
+]
+keywords = ["subtitle", "srt", "ass", "japanese", "chinese", "translation", "whisper", "ollama", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Text Processing :: Linguistic",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "httpx",
+    "rich",
+    "filelock",
+    "platformdirs",
+]
+
+[project.urls]
+Homepage = "https://github.com/kuanKuAns/subja"
+Repository = "https://github.com/kuanKuAns/subja"
+Issues = "https://github.com/kuanKuAns/subja/issues"
+
+[project.scripts]
+subja = "subja.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/subja"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
