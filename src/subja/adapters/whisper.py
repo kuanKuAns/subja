@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from threading import Event
 from typing import Any
 from uuid import uuid4
 
@@ -16,10 +17,15 @@ from ..core.timeline import build_asr_document, parse_whisper_vad_map
 from ..schema import (
     ASR_SCHEMA_VERSION, AsrDocument, AsrSegment, AsrSpan, TimingQuality, read_json_file,
 )
+from .media import _run_cancellable
 
 
 class WhisperError(RuntimeError):
     """Whisper execution or SRT import failed."""
+
+
+class WhisperCancelledError(WhisperError):
+    """The caller cancelled Whisper recognition."""
 
 
 def _safe_native(value: Any) -> Any:
@@ -36,8 +42,10 @@ def run_whisper_asr(
     audio: str | Path, work_dir: WorkDir | str | Path, *, language: str = "ja",
     whisper_bin: str | Path | None = None, whisper_model: str | Path | None = None,
     vad_model: str | Path | None = None, threads: int = 4, prompt: str | None = None,
-    duration_ms: int | None = None,
+    duration_ms: int | None = None, cancel_event: Event | None = None,
 ) -> AsrDocument:
+    if cancel_event is not None and cancel_event.is_set():
+        raise WhisperCancelledError("Whisper recognition cancelled.")
     if language not in ("ja", "en"):
         raise WhisperError("Whisper language must be ja or en.")
     if type(threads) is not int or threads < 1:
@@ -75,10 +83,16 @@ def run_whisper_asr(
             if cleaned:
                 args.extend(["--prompt", cleaned])
             try:
-                result = subprocess.run(
-                    args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
-                    errors="replace", timeout=900, check=False,
-                )
+                if cancel_event is None:
+                    result = subprocess.run(
+                        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                        errors="replace", timeout=900, check=False,
+                    )
+                else:
+                    result = _run_cancellable(
+                        args, 900, cancel_event, WhisperCancelledError("Whisper recognition cancelled."),
+                        merge_output=True,
+                    )
             except subprocess.TimeoutExpired as exc:
                 captured = exc.stdout or ""
                 if isinstance(captured, bytes):

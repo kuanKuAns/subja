@@ -114,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     web = commands.add_parser("web", help="start the local web UI", allow_abbrev=False)
     web.add_argument("--host", default="127.0.0.1")
-    web.add_argument("--port", type=_integer(1, 65535), default=8765)
+    web.add_argument("--port", type=_integer(1, 65535), help="bind port (default: 8765 with fallback)")
     web.add_argument("--root", type=Path)
     web.add_argument("--no-open", action="store_true", help="do not open a browser")
 
@@ -191,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
                     'the web extra with uv sync --extra web or uv tool install ".[web]".'
                 ))
                 return 1
-            server.run_web_server(host=options["host"], port=options["port"], root=root,
-                                  open_browser=not options["no_open"])
+            port = options["port"]
+            server.run_web_server(host=options["host"], port=8765 if port is None else port,
+                                  root=root, open_browser=not options["no_open"], auto_port=port is None)
         else:
             def confirm(paths: list[Path]) -> bool:
                 if not sys.stdin.isatty():

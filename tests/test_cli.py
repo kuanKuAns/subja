@@ -64,10 +64,11 @@ def test_web_passes_options_to_lazy_server(custom, tmp_path, monkeypatch):
         assert cli.main(["web", "--host", "localhost", "--port", "65535",
                          "--root", "videos", "--no-open", "--verbose"]) == 0
         run.assert_called_once_with(host="localhost", port=65535, root=tmp_path / "videos",
-                                    open_browser=False)
+                                    open_browser=False, auto_port=False)
     else:
         assert cli.main(["web"]) == 0
-        run.assert_called_once_with(host="127.0.0.1", port=8765, root=tmp_path, open_browser=True)
+        run.assert_called_once_with(host="127.0.0.1", port=8765, root=tmp_path,
+                                    open_browser=True, auto_port=True)
     load.assert_called_once_with("subja.web.server")
 
 

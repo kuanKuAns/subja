@@ -68,11 +68,21 @@ def test_default_index_loads_only_local_resources(client):
 def test_static_assets_have_explicit_mime_and_safe_dom_access(client, asset, mime):
     response = client.get(f"/static/{asset}")
     _assert_static(response, mime)
-    if asset.endswith(".js"):
-        assert not re.search(
-            r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b|document\s*\.\s*write\b|new\s+Function\b",
-            response.text,
-        )
+    assert not re.search(
+        r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b|document\s*\.\s*write\b|new\s+Function\b",
+        response.text,
+    )
+    assert not re.search(r"\bapi[_-]?key\b", response.text, re.I)
+
+
+def test_doctor_assets_include_optional_status_and_default_model_directories(client):
+    app = client.get("/static/app.js").text
+    styles = client.get("/static/styles.css").text
+    assert "可选 · 未启用" in app
+    assert '.doctor-badge[data-tone="muted"]' in styles
+    assert "~/.local/share/subja/models/" in app
+    assert "~/Library/Application Support/subja/models/" in app
+    assert r"%LOCALAPPDATA%\\subja\\models\\" in app
 
 
 @pytest.mark.parametrize("path", [

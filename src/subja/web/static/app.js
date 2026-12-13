@@ -814,11 +814,12 @@ function credentialSummary(openai) {
     ' · OPENAI_API_KEY ' + boolLabel(openai?.OPENAI_API_KEY);
 }
 
-function doctorCard(label, ok, detail) {
+function doctorCard(label, tone, detail) {
   const card = node('div', undefined, 'doctor-card');
   const head = node('div', undefined, 'doctor-card-head');
-  const badge = node('span', ok ? '已就绪' : '待配置', 'doctor-badge');
-  badge.dataset.tone = ok ? 'good' : 'warn';
+  const labels = { good: '已就绪', warn: '待配置', muted: '可选 · 未启用' };
+  const badge = node('span', labels[tone], 'doctor-badge');
+  badge.dataset.tone = tone;
   head.append(node('strong', label), badge);
   card.append(head, node('p', detail, 'doctor-detail'));
   return card;
@@ -839,22 +840,27 @@ function showDoctorReport(data) {
       details += ' · 字幕滤镜 ' + boolLabel(entry.subtitles_filter);
       if (entry.filter_error) details += ' · ' + entry.filter_error;
     }
-    report.append(doctorCard(label, Boolean(entry.available), details));
+    report.append(doctorCard(label, entry.available ? 'good' : 'warn', details));
   }
+  const ollamaReady = Boolean(data.ollama?.reachable);
   for (const [key, label] of [['ollama', 'Ollama'], ['openai', 'OpenAI 兼容']]) {
     const entry = data[key];
     if (!entry) continue;
+    if (key === 'openai' && ollamaReady && !entry.configured && !entry.reachable) {
+      report.append(doctorCard(label, 'muted', credentialSummary(entry)));
+      continue;
+    }
     const details = [entry.reachable ? '可达' : '不可达', entry.url, entry.status_code, entry.error, entry.hint];
     if (key === 'openai') details.push(credentialSummary(entry));
-    report.append(doctorCard(label, Boolean(entry.reachable), details.filter(Boolean).join(' · ')));
+    report.append(doctorCard(label, entry.reachable ? 'good' : 'warn', details.filter(Boolean).join(' · ')));
   }
   if (data.cjk_font?.name) {
-    report.append(doctorCard('CJK 字体', true, data.cjk_font.name + ' · ' + data.cjk_font.scale + '×'));
+    report.append(doctorCard('CJK 字体', 'good', data.cjk_font.name + ' · ' + data.cjk_font.scale + '×'));
   }
 
   const whisperMissing = !data.whisper_cli?.available || !data.whisper_model?.available || !data.vad_model?.available;
   byId('whisper-guide').hidden = !whisperMissing;
-  const backendOk = Boolean(data.ollama?.reachable || data.openai?.reachable);
+  const backendOk = ollamaReady || Boolean(data.openai?.reachable);
   const coreOk = Boolean(data.ffmpeg?.available && data.ffprobe?.available);
   byId('doctor-dot').dataset.state = coreOk && !whisperMissing && backendOk ? 'good' : 'warn';
 }
@@ -1257,6 +1263,24 @@ byId('ollama-models').addEventListener('change', event => {
   runForm.elements.namedItem('model').value = event.target.value;
 });
 runForm.noValidate = true;
+const setupTips = document.querySelector('#whisper-guide .setup-tips');
+const modelDirectories = [
+  ['Linux', '~/.local/share/subja/models/'],
+  ['macOS', '~/Library/Application Support/subja/models/'],
+  ['Windows', '%LOCALAPPDATA%\\subja\\models\\'],
+];
+const modelTip = node('li');
+modelTip.append(
+  '将 ', node('code', 'whisper-cli'), ' 加入系统 ', node('code', 'PATH'),
+  '，并将 ', node('code', 'ggml-large-v3-turbo.bin'), ' 和 ', node('code', 'ggml-silero-v6.2.0.bin'),
+  ' 放入对应系统的默认自动发现目录，也可通过下方环境变量指定路径。',
+);
+setupTips.replaceChildren(setupTips.firstElementChild, modelTip, ...modelDirectories.map(([system, path]) => {
+  const tip = node('li', system + '：');
+  tip.append(node('code', path));
+  return tip;
+}));
+
 burnForm.noValidate = true;
 runForm.addEventListener('submit', action(submitRun));
 burnForm.addEventListener('submit', action(submitBurn));

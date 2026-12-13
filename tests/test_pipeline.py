@@ -47,7 +47,8 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "fictional-secret-for-tests")
     probe = Mock(return_value=pipeline.media.MediaInfo(18000, 1280, 720, ()))
     monkeypatch.setattr(pipeline.media, "probe_media", probe)
-    monkeypatch.setattr(pipeline.media, "extract_audio_wav", lambda source, output: output.write_bytes(b"wav"))
+    monkeypatch.setattr(pipeline.media, "extract_audio_wav",
+                        lambda source, output, **kw: output.write_bytes(b"wav"))
     native = payload(*(segment([(text, start, end)]) for text, start, end in CUES))
 
     def fake_whisper(args, **kwargs):
@@ -59,6 +60,7 @@ def setup(tmp_path, monkeypatch):
         return CompletedProcess(args, 0, "synthetic whisper log")
 
     monkeypatch.setattr(pipeline.whisper.subprocess, "run", fake_whisper)
+    monkeypatch.setattr(pipeline.whisper, "_run_cancellable", lambda args, *a, **kw: fake_whisper(args))
 
     def request(req):
         body = json.loads(req.content)
@@ -218,11 +220,12 @@ def test_progress_reports_stages_batches_and_full_cache_hits(setup, monkeypatch)
     run(video, burn=True, progress=legacy.append, on_progress=events.append)
     assert all(isinstance(event, pipeline.ProgressEvent) for event in events)
     assert [event.stage for event in events] == [
-        "l1_asr", "l2_segment", "l3_translate", "l3_translate", "l3_translate", "l4_render", "burn",
+        "l1_asr", "l1_asr", "l1_asr", "l2_segment", "l3_translate", "l3_translate",
+        "l3_translate", "l4_render", "burn", "burn",
     ]
-    assert [(event.current, event.total) for event in events[2:5]] == [(1, 3), (2, 3), (3, 3)]
+    assert [(event.current, event.total) for event in events[4:7]] == [(1, 3), (2, 3), (3, 3)]
     assert not any(event.cache_hit for event in events)
-    assert events[1].message == "[REDACTED]."
+    assert events[3].message == "[REDACTED]."
     assert [message.split()[0] for message in legacy] == ["L1", "L2", "L3", "L4", "Burn"]
 
     events.clear()
@@ -261,6 +264,63 @@ def test_pipeline_cancellation_marks_manifest_incomplete_and_resumes(setup, stop
     assert work.read_manifest()["status"] == "complete"
 
 
+@pytest.mark.parametrize("during_whisper", [False, True])
+def test_l1_cancellation_during_subprocess(setup, monkeypatch, during_whisper):
+    video, _, state, _ = setup
+    events = []
+    cancel = Event()
+    if during_whisper:
+        adapter, name = pipeline.whisper, "run_whisper_asr"
+        error = pipeline.whisper.WhisperCancelledError
+        message = "Running Whisper speech recognition"
+    else:
+        adapter, name = pipeline.media, "extract_audio_wav"
+        error = pipeline.media.MediaCancelledError
+        message = "Extracting audio track"
+
+    def interrupt(*args, cancel_event, **kwargs):
+        assert cancel_event is cancel
+        assert events[-1] == pipeline.ProgressEvent("l1_asr", 0, 0, message=message)
+        cancel_event.set()
+        raise error("Cancelled")
+
+    monkeypatch.setattr(adapter, name, interrupt)
+    with pytest.raises(pipeline.PipelineCancelledError):
+        run(video, on_progress=events.append, cancel_event=cancel)
+    assert [event.message for event in events] == (
+        ["Extracting audio track", message] if during_whisper else [message]
+    )
+    work = WorkDir(video.with_name(video.name + ".work"))
+    assert work.read_manifest()["status"] == "incomplete"
+    assert not work.asr_doc_path.exists()
+    assert state["calls"] == []
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_burn_cancellation_during_subprocess(setup, monkeypatch, standalone):
+    video, _, _, _ = setup
+    events = []
+    cancel = Event()
+
+    def encode(*args, cancel_event, **kwargs):
+        assert cancel_event is cancel
+        assert events[-1] == pipeline.ProgressEvent("burn", 0, 0, message="Burning hard subtitles")
+        cancel_event.set()
+        raise pipeline.media.MediaCancelledError("Cancelled")
+
+    monkeypatch.setattr(pipeline.media, "burn_subtitles", encode)
+    if standalone:
+        run(video)
+        operation = pipeline.burn_pipeline
+    else:
+        operation = lambda *args, **kwargs: run(*args, burn=True, **kwargs)
+    with pytest.raises(pipeline.PipelineCancelledError):
+        operation(video, on_progress=events.append, cancel_event=cancel)
+    assert [event.message for event in events if event.stage == "burn"] == ["Burning hard subtitles"]
+    work = WorkDir(video.with_name(video.name + ".work"))
+    assert work.read_manifest()["status"] == ("complete" if standalone else "incomplete")
+
+
 def test_standalone_render_and_burn_progress_and_cancellation(setup, monkeypatch):
     video, _, _, _ = setup
     run(video)
@@ -271,13 +331,13 @@ def test_standalone_render_and_burn_progress_and_cancellation(setup, monkeypatch
     pipeline.render_pipeline(video, on_progress=events.append, cancel_event=cancel)
     pipeline.burn_pipeline(video, on_progress=events.append, cancel_event=cancel)
     assert [(event.stage, event.current, event.total) for event in events] == [
-        ("l4_render", 1, 1), ("burn", 1, 1),
+        ("l4_render", 1, 1), ("burn", 0, 0), ("burn", 1, 1),
     ]
     cancel.set()
     for operation in (pipeline.render_pipeline, pipeline.burn_pipeline):
         with pytest.raises(pipeline.PipelineCancelledError):
             operation(video, on_progress=events.append, cancel_event=cancel)
-    assert len(events) == 2
+    assert len(events) == 3
     assert encode.call_count == 1
 
 

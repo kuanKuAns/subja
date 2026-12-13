@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import mimetypes
 import os
 import re
+import socket
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
@@ -537,19 +539,51 @@ def create_app(
     return app
 
 
+def resolve_bind_port(host: str, port: int, *, auto_fallback: bool = False, max_attempts: int = 20) -> int:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive.")
+    last = min(65535, port + max_attempts - 1) if auto_fallback else port
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        for candidate in range(port, last + 1):
+            try:
+                for family, kind, protocol, _, address in addresses:
+                    with socket.socket(family, kind, protocol) as listener:
+                        if os.name != "nt":
+                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        if family == socket.AF_INET6:
+                            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        listener.bind((address[0], candidate, *address[2:]))
+                return candidate
+            except OSError as exc:
+                if exc.errno not in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)):
+                    raise
+    except OSError as exc:
+        raise RuntimeError(config.redact_secrets(f"Cannot bind web server on {host}: {exc}")) from None
+    if last == port:
+        raise RuntimeError(f"Port {port} is already in use. Choose a different --port.")
+    raise RuntimeError(f"Ports {port}–{last} are already in use. Choose a different --port.")
+
+
 def run_web_server(
     *, host: str = "127.0.0.1", port: int = 8765, root: Path | str | None = None,
-    open_browser: bool = True, static_dir: Path | None = None,
+    open_browser: bool = True, static_dir: Path | None = None, auto_port: bool = False,
 ) -> None:
     import uvicorn
+
+    requested_port = port
+    port = resolve_bind_port(host, port, auto_fallback=auto_port)
+    address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if ":" in address and not address.startswith("["):
+        address = f"[{address}]"
+    url = f"http://{address}:{port}/"
+    if port != requested_port:
+        print(config.redact_secrets(f"Port {requested_port} is already in use. Using {url}"), flush=True)
 
     app = create_app(root=Path.cwd() if root is None else root, host=host, port=port, static_dir=static_dir)
     timer = None
     if open_browser:
-        address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-        if ":" in address and not address.startswith("["):
-            address = f"[{address}]"
-        timer = threading.Timer(0.5, webbrowser.open, args=(f"http://{address}:{port}/",))
+        timer = threading.Timer(0.5, webbrowser.open, args=(url,))
         timer.daemon = True
         timer.start()
     try:

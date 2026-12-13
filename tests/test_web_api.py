@@ -1,7 +1,11 @@
 """Offline API coverage using real synthetic cache and subtitle artifacts."""
 
+import errno
 import os
-from unittest.mock import Mock
+import socket
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import httpx
 import pytest
@@ -10,12 +14,13 @@ pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient
 
-from subja import __version__, pipeline
+from subja import __version__, cli, pipeline
 from subja.cache import LAYER_ORDER, WorkDir, atomic_write_json, sha256_file
 from subja.core.render import parse_srt
 from subja.schema import TranslatedUnit, TranslatedUnitsDocument, read_json_file
 from subja.web import create_app, run_web_server
 from subja.web.schemas import UpdateTranslationsRequest
+from subja.web.server import resolve_bind_port
 
 
 @pytest.fixture
@@ -61,15 +66,91 @@ def test_index_health_and_server_entry(tmp_path, monkeypatch):
 
     run = Mock()
     timer = Mock()
+    resolve = Mock(side_effect=lambda host, port, **kw: port)
     monkeypatch.setattr("uvicorn.run", run)
     monkeypatch.setattr("subja.web.server.threading.Timer", timer)
+    monkeypatch.setattr("subja.web.server.resolve_bind_port", resolve)
     run_web_server(root=tmp_path, host="::1", port=9123, open_browser=False, static_dir=static)
+    resolve.assert_called_once_with("::1", 9123, auto_fallback=False)
     timer.assert_not_called()
     assert run.call_args.kwargs["host"] == "::1" and run.call_args.kwargs["port"] == 9123
     run_web_server(root=tmp_path, host="::1", port=9123)
     assert timer.call_args.kwargs["args"] == ("http://[::1]:9123/",)
     timer.return_value.start.assert_called_once()
     timer.return_value.cancel.assert_called_once()
+
+
+@pytest.fixture
+def occupied_web_port(monkeypatch):
+    host, port = "127.0.0.1", 8765
+    with ExitStack() as stack:
+        try:
+            listener = stack.enter_context(socket.socket())
+            listener.bind((host, port))
+            listener.listen()
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EADDRINUSE):
+                raise
+            # Some sandboxes forbid TCP sockets, and a developer may already use the default.
+            probe = MagicMock()
+            probe.__enter__.return_value = probe
+
+            def bind(address):
+                if address == (host, port):
+                    raise OSError(errno.EADDRINUSE, "Synthetic port in use")
+
+            probe.bind.side_effect = bind
+            monkeypatch.setattr("subja.web.server.socket", SimpleNamespace(
+                getaddrinfo=socket.getaddrinfo, socket=Mock(return_value=probe),
+                SOCK_STREAM=socket.SOCK_STREAM, SOL_SOCKET=socket.SOL_SOCKET, SO_REUSEADDR=socket.SO_REUSEADDR,
+                AF_INET6=socket.AF_INET6,
+            ))
+        yield host, port
+
+
+def test_bind_port_uses_next_free_port_and_reports_exhaustion(occupied_web_port):
+    host, port = occupied_web_port
+    assert resolve_bind_port(host, port, auto_fallback=True) == port + 1
+    with pytest.raises(RuntimeError, match=r"8765.*already in use.*--port"):
+        resolve_bind_port(host, port)
+    with pytest.raises(RuntimeError, match=r"8765.*already in use"):
+        resolve_bind_port(host, port, auto_fallback=True, max_attempts=1)
+
+
+def test_bind_port_stops_after_twenty_ipv6_ports(monkeypatch):
+    listener = MagicMock()
+    listener.__enter__.return_value = listener
+    listener.bind.side_effect = OSError(errno.EADDRINUSE, "Synthetic port in use")
+    sockets = Mock(return_value=listener)
+    monkeypatch.setattr("subja.web.server.socket.socket", sockets)
+
+    with pytest.raises(RuntimeError, match=r"8765–8784.*already in use"):
+        resolve_bind_port("::1", 8765, auto_fallback=True)
+    assert sockets.call_args.args[0] == socket.AF_INET6
+    assert [args[0] for args, _ in listener.bind.call_args_list] == [
+        ("::1", port, 0, 0) for port in range(8765, 8785)
+    ]
+
+
+def test_web_uses_resolved_port_and_rejects_explicit_conflict(
+    occupied_web_port, tmp_path, monkeypatch, capsys,
+):
+    host, port = occupied_web_port
+    run = Mock()
+    timer = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr("subja.web.server.threading.Timer", timer)
+
+    assert cli.main(["web", "--root", str(tmp_path), "--port", str(port)]) == 1
+    assert f"Port {port} is already in use" in capsys.readouterr().err
+    run.assert_not_called()
+    timer.assert_not_called()
+
+    assert cli.main(["web", "--root", str(tmp_path)]) == 0
+    assert run.call_args.kwargs == {"host": host, "port": port + 1, "access_log": False}
+    url = f"http://{host}:{port + 1}/"
+    assert timer.call_args.kwargs["args"] == (url,)
+    assert f"Port {port} is already in use. Using {url}" in capsys.readouterr().out
 
 
 def test_doctor_passes_urls_and_confines_configured_credentials(tmp_path, monkeypatch):

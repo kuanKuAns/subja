@@ -112,7 +112,7 @@ def _file_identity(path: Path) -> dict[str, Any]:
 
 
 def _run_asr(work, source, srt, video, *, language, whisper_bin, whisper_model,
-             vad_model, threads, asr_prompt, force_asr, burn, protected):
+             vad_model, threads, asr_prompt, force_asr, burn, protected, on_progress, cancel_event):
     input_hash = sha256_file(srt or source)
     video_hash = (sha256_file(video) if srt else input_hash) if video is not None else None
     cached_metadata = (
@@ -153,13 +153,21 @@ def _run_asr(work, source, srt, video, *, language, whisper_bin, whisper_model,
             atomic_write_text(work.l1_dir / "imported.srt",
                               redact_secrets(srt.read_text(encoding="utf-8-sig")))
         else:
-            media.extract_audio_wav(source, work.audio_wav_path)
-            metadata["audio_sha256"] = sha256_file(work.audio_wav_path)
-            doc = whisper.run_whisper_asr(
-                work.audio_wav_path, work, language=language, whisper_bin=binary,
-                whisper_model=weights, vad_model=vad, threads=threads, prompt=prompt,
-                duration_ms=metadata["duration_ms"],
-            )
+            options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+            try:
+                _emit_progress(on_progress, "l1_asr", 0, 0, message="Extracting audio track")
+                media.extract_audio_wav(source, work.audio_wav_path, **options)
+                _check_cancelled(cancel_event)
+                metadata["audio_sha256"] = sha256_file(work.audio_wav_path)
+                _emit_progress(on_progress, "l1_asr", 0, 0, message="Running Whisper speech recognition")
+                doc = whisper.run_whisper_asr(
+                    work.audio_wav_path, work, language=language, whisper_bin=binary,
+                    whisper_model=weights, vad_model=vad, threads=threads, prompt=prompt,
+                    duration_ms=metadata["duration_ms"], **options,
+                )
+                _check_cancelled(cancel_event)
+            except (media.MediaCancelledError, whisper.WhisperCancelledError):
+                raise PipelineCancelledError("Pipeline cancelled.") from None
     if srt is not None:
         metadata["srt_sha256"] = input_hash
         metadata.setdefault("duration_ms", doc.duration_ms)
@@ -372,6 +380,7 @@ def run_pipeline(
                 work, source, srt, video, language=language, whisper_bin=whisper_bin,
                 whisper_model=whisper_model, vad_model=vad_model, threads=threads,
                 asr_prompt=asr_prompt, force_asr=force_asr, burn=burn, protected=protected_inputs,
+                on_progress=on_progress, cancel_event=cancel_event,
             )
             manifest = work.read_manifest()
             manifest["input"] = {
@@ -413,7 +422,8 @@ def run_pipeline(
                 report_progress("Burn · Encode video")
                 _check_cancelled(cancel_event)
                 burned = _burn(video, work, ass=outputs["ass"],
-                               out=outputs["ass"].with_suffix(".subja.mp4"))
+                               out=outputs["ass"].with_suffix(".subja.mp4"),
+                               on_progress=on_progress, cancel_event=cancel_event)
                 _emit_progress(on_progress, "burn", 1, 1, message="Video encoded.")
                 _check_cancelled(cancel_event)
         except (Exception, KeyboardInterrupt):
@@ -650,7 +660,7 @@ def update_translations_pipeline(
 
 
 def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="veryfast",
-          threads=0, audio_codec="aac") -> Path:
+          threads=0, audio_codec="aac", on_progress=None, cancel_event=None) -> Path:
     if not video.is_file() or video.suffix.lower() == ".srt":
         raise PipelineError("Burn requires an existing video file.")
     if ass is None:
@@ -659,11 +669,15 @@ def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="ver
     ass = Path(ass)
     if not ass.is_file():
         raise PipelineError("ASS file is missing. Run subja render or specify --ass.")
-    # The media adapter preflights the filter before encoding.
-    return media.burn_subtitles(
-        video, ass, out if out is not None else video.with_suffix(".subja.mp4"),
-        crf=crf, preset=preset, threads=threads, audio_codec=audio_codec,
-    )
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    _emit_progress(on_progress, "burn", 0, 0, message="Burning hard subtitles")
+    try:
+        return media.burn_subtitles(
+            video, ass, out if out is not None else video.with_suffix(".subja.mp4"),
+            crf=crf, preset=preset, threads=threads, audio_codec=audio_codec, **options,
+        )
+    except media.MediaCancelledError:
+        raise PipelineCancelledError("Pipeline cancelled.") from None
 
 
 def burn_pipeline(
@@ -684,7 +698,8 @@ def burn_pipeline(
                 pass
         _check_cancelled(cancel_event)
         output = _burn(video, work, ass=ass, out=out, crf=crf, preset=preset,
-                       threads=threads, audio_codec=audio_codec)
+                       threads=threads, audio_codec=audio_codec, on_progress=on_progress,
+                       cancel_event=cancel_event)
         _emit_progress(on_progress, "burn", 1, 1, message="Video encoded.")
         _check_cancelled(cancel_event)
         return output

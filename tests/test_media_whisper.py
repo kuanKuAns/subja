@@ -1,8 +1,11 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
-from unittest.mock import Mock
+from threading import Event, Timer
+from time import monotonic
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -141,6 +144,105 @@ def whisper_options(tmp_path, monkeypatch):
     ):
         monkeypatch.setattr(whisper, resolver, lambda override, name=filename: tmp_path / name)
     return WorkDir(tmp_path / "video.work")
+
+
+@pytest.mark.parametrize("operation", ["extract", "whisper", "burn"])
+@pytest.mark.parametrize("pre_cancelled", [False, True])
+def test_media_and_whisper_cancel_and_remove_staging(tmp_path, monkeypatch, whisper_options,
+                                                     operation, pre_cancelled):
+    cancel = Event()
+    if pre_cancelled:
+        cancel.set()
+    source = tmp_path / "clip.mp4"
+    subtitles = tmp_path / "clip.ass"
+    subtitles.write_text("[Script Info]")
+    output = tmp_path / "existing-output"
+    output.write_bytes(b"previous")
+    real_popen = subprocess.Popen
+    children = []
+    timers = []
+
+    def popen(args, **kwargs):
+        assert not pre_cancelled
+        if "-filters" in args:
+            command = "print(' ... subtitles V->V')"
+        elif args[0] == "ffprobe":
+            command = f"print({_probe_data()!r})"
+        else:
+            artifact = Path(args[-1])
+            if operation == "whisper":
+                artifact = Path(args[args.index("-of") + 1]).with_suffix(".json")
+            artifact.write_bytes(b"partial output")
+            command = "import time; time.sleep(30)"
+        child = real_popen([sys.executable, "-c", command], **kwargs)
+        children.append(child)
+        if command.endswith("time.sleep(30)"):
+            timer = Timer(0.15, cancel.set)
+            timer.start()
+            timers.append(timer)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    started = monotonic()
+    try:
+        if operation == "extract":
+            with pytest.raises(media.MediaCancelledError):
+                media.extract_audio_wav(source, output, cancel_event=cancel)
+        elif operation == "whisper":
+            with pytest.raises(whisper.WhisperCancelledError):
+                whisper.run_whisper_asr(source, whisper_options, cancel_event=cancel)
+        else:
+            with pytest.raises(media.MediaCancelledError):
+                media.burn_subtitles(source, subtitles, output, cancel_event=cancel)
+        assert monotonic() - started < 3
+        assert bool(children) == (not pre_cancelled)
+        assert all(child.returncode is not None for child in children)
+        assert pre_cancelled or children[-1].returncode != 0
+        assert output.read_bytes() == b"previous"
+        assert set(tmp_path.iterdir()) <= {subtitles, output, whisper_options.root}
+        assert not whisper_options.whisper_log_path.exists()
+        assert not whisper_options.whisper_native_json_path.exists()
+        if whisper_options.l1_dir.exists():
+            assert not list(whisper_options.l1_dir.iterdir())
+    finally:
+        for timer in timers:
+            timer.cancel()
+            timer.join()
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_cancellable_runner_kills_a_child_that_ignores_terminate(monkeypatch):
+    cancel = Mock(spec=Event)
+    cancel.is_set.return_value = False
+    cancel.wait.return_value = True
+    args = ["synthetic-child"]
+    child = Mock()
+    child.poll.return_value = None
+    child.wait.side_effect = [subprocess.TimeoutExpired(args, 2), -9]
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+
+    with pytest.raises(media.MediaCancelledError):
+        media._run_cancellable(args, 300, cancel, media.MediaCancelledError("Cancelled"))
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert child.wait.call_args_list == [call(timeout=2), call()]
+
+
+def test_cancellable_runner_collects_output_on_error_and_timeout():
+    cancel = Event()
+    command = [sys.executable, "-c",
+               "import sys; print('a' * 200_000); print('synthetic error', file=sys.stderr); sys.exit(7)"]
+    result = media._run_cancellable(command, 5, cancel, media.MediaCancelledError())
+    assert (len(result.stdout), result.stderr, result.returncode) == (200_001, "synthetic error\n", 7)
+    merged = media._run_cancellable(command, 5, cancel, media.MediaCancelledError(), merge_output=True)
+    assert ("synthetic error\n" in merged.stdout, merged.stderr, merged.returncode) == (True, None, 7)
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        media._run_cancellable(command, 0, cancel, media.MediaCancelledError())
+    assert exc.value.timeout == 0
 
 
 @pytest.mark.parametrize(("argument", "label", "resolver"), [
