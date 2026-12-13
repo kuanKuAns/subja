@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -53,7 +55,7 @@ def _render_options(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Describe the five public commands and their argument constraints."""
+    """Describe the public commands and their argument constraints."""
     parser = _Parser(prog="subja", description="Generate, translate and export video subtitles.",
                      allow_abbrev=False)
     parser.add_argument("-v", "--verbose", action="store_true", help="show pipeline stages")
@@ -110,7 +112,13 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--dry-run", action="store_true")
     clean.add_argument("--yes", action="store_true")
 
-    for command in (run, render, burn, doctor, clean):
+    web = commands.add_parser("web", help="start the local web UI", allow_abbrev=False)
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=_integer(1, 65535), default=8765)
+    web.add_argument("--root", type=Path)
+    web.add_argument("--no-open", action="store_true", help="do not open a browser")
+
+    for command in (run, render, burn, doctor, clean, web):
         command.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
                              help="show additional details")
     return parser
@@ -169,6 +177,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(dumps_strict_json(report, indent=2))
             else:
                 _show_doctor(console, report)
+        elif command == "web":
+            root = (options["root"] or Path.cwd()).resolve()
+            if not root.is_dir():
+                raise pipeline.PipelineError(f"Web root must be an existing directory: {root}")
+            try:
+                if any(importlib.util.find_spec(name) is None for name in ("fastapi", "uvicorn")):
+                    raise ImportError
+                server = importlib.import_module("subja.web.server")
+            except ImportError:
+                error_console.print(redact_secrets(
+                    'Web UI is unavailable. Use a release that includes the web server and install '
+                    'the web extra with uv sync --extra web or uv tool install ".[web]".'
+                ))
+                return 1
+            server.run_web_server(host=options["host"], port=options["port"], root=root,
+                                  open_browser=not options["no_open"])
         else:
             def confirm(paths: list[Path]) -> bool:
                 if not sys.stdin.isatty():

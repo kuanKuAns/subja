@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from threading import Event
 from typing import Any
 
 import httpx
@@ -14,7 +15,10 @@ from ..cache import WorkDir, atomic_write_json
 from ..config import redact_secrets, resolve_model, resolve_ollama_url
 from ..core.translator import parse_batch_translations
 from ..schema import SourceUnit, TranslatedUnit
-from ._translation import TranslationError, Usage, checked_batch_size, translate_batches
+from ._translation import (
+    TranslationCancelledError, TranslationError, Usage, check_cancelled, checked_batch_size,
+    translate_batches,
+)
 
 
 def translate(
@@ -23,8 +27,11 @@ def translate(
     work_dir: WorkDir | None = None, binding_hash: str | None = None,
     transport: httpx.BaseTransport | None = None, num_ctx: int = 8192,
     unload_after: bool = False,
+    on_batch_progress: Callable[[int, int, bool, str], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> tuple[TranslatedUnit, ...]:
     try:
+        check_cancelled(cancel_event)
         model = resolve_model(model)
         url = resolve_ollama_url(base_url)
         if type(num_ctx) is not int or num_ctx < 6144:
@@ -63,9 +70,10 @@ def translate(
                     sources, batch_size=batch_size, glossary=glossary, work_dir=work_dir,
                     binding_hash=binding_hash, template=template, complete=complete, usage=usage,
                     max_split_depth=None, retry_options={"options": {**options, "temperature": 0.05}},
+                    on_batch_progress=on_batch_progress, cancel_event=cancel_event,
                 )
             finally:
-                if unload_after:
+                if unload_after and not (cancel_event is not None and cancel_event.is_set()):
                     warning = None
                     try:
                         response = client.post(
@@ -83,5 +91,7 @@ def translate(
                             pass
                 if work_dir is not None and binding_hash:
                     atomic_write_json(work_dir.usage_path, asdict(usage))
+    except TranslationCancelledError:
+        raise
     except (RuntimeError, ValueError, OSError, httpx.HTTPError, httpx.InvalidURL) as exc:
         raise TranslationError(redact_secrets(str(exc))) from None

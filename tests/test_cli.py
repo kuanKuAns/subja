@@ -1,6 +1,7 @@
 """CLI argument, dispatch, and output checks with local mocks."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -14,7 +15,60 @@ from tests.test_pipeline import setup  # noqa: F401 - shared mocked pipeline fix
 def test_help_lists_public_commands(capsys):
     assert cli.main(["--help"]) == 0
     help_text = capsys.readouterr().out
-    assert all(name in help_text for name in ("run", "render", "burn", "doctor", "clean"))
+    assert "{run,render,burn,doctor,clean,web}" in help_text
+
+
+def test_web_help_does_not_load_optional_dependencies(capsys, monkeypatch):
+    find_spec = Mock(side_effect=AssertionError("web dependencies loaded by help"))
+    monkeypatch.setattr(cli.importlib.util, "find_spec", find_spec)
+    assert cli.main(["web", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert all(option in help_text for option in ("--host", "--port", "--root", "--no-open", "--verbose"))
+    find_spec.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["fastapi", "uvicorn", "subja.web.server"])
+def test_web_unavailable_has_install_hint(missing, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: None if name == missing else object())
+    load = Mock(side_effect=ModuleNotFoundError(name=missing))
+    monkeypatch.setattr(cli.importlib, "import_module", load)
+    assert cli.main(["web", "--root", str(tmp_path)]) == 1
+    error = capsys.readouterr().err
+    assert "uv sync --extra web" in error
+    assert 'uv tool install ".[web]"' in error
+    assert "Traceback" not in error
+    if missing == "subja.web.server":
+        load.assert_called_once_with("subja.web.server")
+    else:
+        load.assert_not_called()
+
+
+@pytest.mark.parametrize("is_file", [False, True])
+def test_web_root_must_be_an_existing_directory(is_file, tmp_path, capsys):
+    root = tmp_path / "invalid"
+    if is_file:
+        root.touch()
+    assert cli.main(["web", "--root", str(root)]) == 1
+    assert "Web root must be an existing directory" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_web_passes_options_to_lazy_server(custom, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.importlib.util, "find_spec", Mock(return_value=object()))
+    run = Mock()
+    load = Mock(return_value=SimpleNamespace(run_web_server=run))
+    monkeypatch.setattr(cli.importlib, "import_module", load)
+    if custom:
+        (tmp_path / "videos").mkdir()
+        assert cli.main(["web", "--host", "localhost", "--port", "65535",
+                         "--root", "videos", "--no-open", "--verbose"]) == 0
+        run.assert_called_once_with(host="localhost", port=65535, root=tmp_path / "videos",
+                                    open_browser=False)
+    else:
+        assert cli.main(["web"]) == 0
+        run.assert_called_once_with(host="127.0.0.1", port=8765, root=tmp_path, open_browser=True)
+    load.assert_called_once_with("subja.web.server")
 
 
 def test_run_and_render_through_cli(setup, tmp_path, capsys):
@@ -163,6 +217,8 @@ def test_missing_model_prompts_for_ollama_list(tmp_path, monkeypatch, capsys):
     (["render", "video.mp4"], ["--resolution", "100x1"]),
     (["burn", "video.mp4"], ["--crf", "52"]),
     (["clean", "video.mp4"], ["--layer", "l5"]),
+    (["web"], ["--port", "0"]),
+    (["web"], ["--port", "65536"]),
     (["run"], []),
 ])
 def test_invalid_arguments_fail_in_argparse(command, option, capsys):

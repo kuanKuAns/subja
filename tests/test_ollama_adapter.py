@@ -1,5 +1,6 @@
 import json
 import warnings
+from threading import Event
 
 import httpx
 import pytest
@@ -29,6 +30,43 @@ def replies(indices, text="星舟划过夜空"):
 def response(indices, text="星舟划过夜空"):
     content = "<think>略</think>\n```json\n" + json.dumps({"translations": replies(indices, text)}) + "\n```"
     return httpx.Response(200, json={"message": {"content": content}})
+
+
+def test_batch_progress_and_cancellation_during_clean_retry(tmp_path, monkeypatch):
+    work = WorkDir(tmp_path / "clip.work")
+    cancel = Event()
+    progress, calls = [], []
+    monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "translated")
+    monkeypatch.setenv("OPENAI_API_KEY", "restored from cache")
+
+    def handler(request):
+        body, _, indices = unpack(request)
+        calls.extend(indices)
+        if indices == [1] and body["options"]["temperature"] == 0.05:
+            cancel.set()
+            return httpx.Response(500)
+        return response(indices, "译文 unexpected" if indices == [1] else "星舟划过夜空")
+
+    def report(*event):
+        progress.append(event)
+
+    options = dict(model="test", batch_size=1, work_dir=work, binding_hash="binding",
+                   on_batch_progress=report, cancel_event=cancel)
+    with pytest.raises(ollama.TranslationCancelledError):
+        ollama.translate(sources(2), transport=httpx.MockTransport(handler), **options)
+    assert calls == [0, 1, 1]
+    assert progress == [(1, 2, False, "Batch 1/2 [REDACTED].")]
+    saved = work.batch_path(0).read_bytes()
+    assert not work.batch_path(1).exists()
+
+    cancel.clear()
+    output = ollama.translate(
+        sources(2), transport=httpx.MockTransport(lambda req: response(unpack(req)[2])), **options,
+    )
+    assert progress[1:] == [(1, 2, True, "Batch 1/2 [REDACTED]."),
+                            (2, 2, False, "Batch 2/2 [REDACTED].")]
+    assert work.batch_path(0).read_bytes() == saved
+    assert [unit.index for unit in output] == [0, 1]
 
 
 @pytest.fixture(autouse=True)

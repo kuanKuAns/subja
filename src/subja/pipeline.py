@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
-from collections.abc import Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx
 
 from .adapters import media, ollama, openai_compat, whisper
-from .adapters._translation import checked_batch_size
+from .adapters._translation import TranslationCancelledError, checked_batch_size
 from .cache import (
     LAYER_ORDER, CacheCorruptionError, WorkDir, WorkDirNotFoundError,
     atomic_write_bytes, atomic_write_json, atomic_write_text,
@@ -29,11 +32,24 @@ from .config import (
 )
 from .core import glossary as terms
 from .core import render, segment, translator, typeset
-from .schema import SourceUnitsDocument, TranslatedUnitsDocument, read_json_file
+from .schema import SchemaError, SourceUnit, SourceUnitsDocument, TranslatedUnitsDocument, read_json_file
 
 
 class PipelineError(RuntimeError):
     """The requested pipeline operation cannot complete."""
+
+
+class PipelineCancelledError(PipelineError):
+    """The caller cancelled the pipeline."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressEvent:
+    stage: str
+    current: int
+    total: int
+    cache_hit: bool = False
+    message: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +68,19 @@ def _safe_data(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_safe_data(item) for item in value]
     return value
+
+
+def _check_cancelled(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise PipelineCancelledError("Pipeline cancelled.")
+
+
+def _emit_progress(
+    on_progress: Callable[[ProgressEvent], None] | None, stage: str, current: int, total: int,
+    cache_hit: bool = False, message: str = "",
+) -> None:
+    if on_progress is not None:
+        on_progress(ProgressEvent(stage, current, total, cache_hit, redact_secrets(message)))
 
 
 def _remove(path: Path) -> None:
@@ -160,7 +189,8 @@ def _run_segmentation(work, doc, mode, *, protected):
 
 
 def _run_translation(work, sources, duration_ms, *, backend, model, base_url, batch_size,
-                     reasoning_effort, glossary, unload_after, force_translate, protected):
+                     reasoning_effort, glossary, unload_after, force_translate, protected,
+                     on_batch_progress, cancel_event):
     digest = sources.source_digest
     binding = compute_l3_binding_hash(
         source_digest=digest, backend=backend, model=model, batch_size=batch_size,
@@ -183,10 +213,18 @@ def _run_translation(work, sources, duration_ms, *, backend, model, base_url, ba
     )
     options = dict(model=model, base_url=base_url, glossary=glossary, work_dir=work,
                    batch_size=batch_size, binding_hash=binding)
-    if backend == "ollama":
-        units = ollama.translate(sources.units, unload_after=unload_after, **options)
-    else:
-        units = openai_compat.translate(sources.units, reasoning_effort=reasoning_effort, **options)
+    if on_batch_progress is not None:
+        options["on_batch_progress"] = on_batch_progress
+    if cancel_event is not None:
+        options["cancel_event"] = cancel_event
+    try:
+        if backend == "ollama":
+            units = ollama.translate(sources.units, unload_after=unload_after, **options)
+        else:
+            units = openai_compat.translate(sources.units, reasoning_effort=reasoning_effort, **options)
+    except TranslationCancelledError as exc:
+        raise PipelineCancelledError(redact_secrets(str(exc))) from None
+    _check_cancelled(cancel_event)
     qc = translator.translation_qc(sources.units, units, duration_ms, sources.language)
     atomic_write_json(work.qc_path, _safe_data(qc.to_dict()))
     translated = work.commit_translated_units(
@@ -195,29 +233,38 @@ def _run_translation(work, sources, duration_ms, *, backend, model, base_url, ba
     return translated, False
 
 
-def _render(work: WorkDir, source: Path, translated: TranslatedUnitsDocument,
-            sources: SourceUnitsDocument | None, *, srt_format, style, margin_v, font,
-            max_cue_chars, resolution, out_dir, reuse=False, protected=()):
+def _render_settings(work, sources, *, srt_format, style, margin_v, font, max_cue_chars, resolution):
+    if srt_format not in render.SRT_FORMATS:
+        raise PipelineError("SRT format must be zh, bilingual, or both.")
     mode = sources.mode if sources else "tight"
     if max_cue_chars is None:
         max_cue_chars = (typeset.DEFAULT_SENTENCE_MAX_CUE_CHARS if mode == "sentence"
                         else typeset.DEFAULT_TIGHT_MAX_CUE_CHARS)
-    if max_cue_chars < 1:
-        raise PipelineError("--max-cue-chars must be positive.")
-    metadata = read_json_file(work.media_json_path) if work.media_json_path.is_file() else {}
+    if type(max_cue_chars) is not int or max_cue_chars < 1:
+        raise PipelineError("--max-cue-chars must be a positive integer.")
     if resolution is None:
+        metadata = read_json_file(work.media_json_path) if work.media_json_path.is_file() else {}
         width = metadata.get("width") or render.BASE_WIDTH
         height = metadata.get("height") or render.BASE_HEIGHT
     else:
         width, height = render.parse_resolution(resolution)
     name, _ = detect_cjk_font(font)
     ass_style = render.resolve_ass_style(style, width=width, height=height, margin_v=margin_v, font=name)
+    return mode, max_cue_chars, ass_style
+
+
+def _render(work: WorkDir, source: Path, translated: TranslatedUnitsDocument,
+            sources: SourceUnitsDocument | None, *, srt_format, style, margin_v, font,
+            max_cue_chars, resolution, out_dir, reuse=False, protected=()):
+    mode, max_cue_chars, ass_style = _render_settings(
+        work, sources, srt_format=srt_format, style=style, margin_v=margin_v, font=font,
+        max_cue_chars=max_cue_chars, resolution=resolution,
+    )
     binding = compute_l4_binding_hash(
         translated_sha256=sha256_file(work.translated_path), srt_format=srt_format, style=style,
-        margin_v=margin_v, font=name, max_cue_chars=max_cue_chars, resolution=f"{width}x{height}",
+        margin_v=margin_v, font=ass_style.font, max_cue_chars=max_cue_chars,
+        resolution=f"{ass_style.width}x{ass_style.height}",
     )
-    if srt_format not in render.SRT_FORMATS:
-        raise PipelineError("SRT format must be zh, bilingual, or both.")
     formats = ("zh", "bilingual", "ass") if srt_format == "both" else (srt_format, "ass")
     names = {kind: f"{source.stem}.{kind}.srt" if kind != "ass" else f"{source.stem}.ass"
              for kind in formats}
@@ -274,6 +321,8 @@ def run_pipeline(
     vad_model=None, threads=4, from_srt=None, srt_format="both", style="default", margin_v=None,
     font=None, max_cue_chars=None, resolution=None, out_dir=None, work_dir=None, burn=False,
     force_asr=False, force_translate=False, progress: Callable[[str], None] | None = None,
+    on_progress: Callable[[ProgressEvent], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> PipelineResult:
     """Run ASR/import, segmentation, translation, and export under one lock."""
     source = Path(input_path or from_srt) if input_path or from_srt else None
@@ -307,6 +356,10 @@ def run_pipeline(
     protected_inputs = tuple(p for p in (source, srt, Path(glossary) if glossary else None) if p is not None)
     work = WorkDir(resolve_work_dir(source, work_dir))
     report_progress = progress or (lambda stage: None)
+
+    def batch_progress(completed, total, cache_hit, message):
+        _emit_progress(on_progress, "l3_translate", completed, total, cache_hit, message)
+
     with work.lock():
         work.ensure_layout()
         manifest = work.read_manifest()
@@ -314,6 +367,7 @@ def run_pipeline(
         work.write_manifest(manifest)
         try:
             report_progress("L1 · Import SRT" if srt else "L1 · Recognize audio")
+            _check_cancelled(cancel_event)
             doc, metadata, l1_hit = _run_asr(
                 work, source, srt, video, language=language, whisper_bin=whisper_bin,
                 whisper_model=whisper_model, vad_model=vad_model, threads=threads,
@@ -328,25 +382,40 @@ def run_pipeline(
             if srt is not None:
                 manifest["input"]["srt_path"] = redact_secrets(str(srt.absolute()))
             work.write_manifest(manifest)
+            _emit_progress(on_progress, "l1_asr", 1, 1, l1_hit, "ASR ready.")
             report_progress("L2 · Segment subtitles")
+            _check_cancelled(cancel_event)
             sources, l2_hit = _run_segmentation(work, doc, mode, protected=protected_inputs)
+            _emit_progress(on_progress, "l2_segment", 1, 1, l2_hit, "Source cues ready.")
             report_progress("L3 · Translate subtitles")
+            _check_cancelled(cancel_event)
             translated, l3_hit = _run_translation(
                 work, sources, doc.duration_ms, backend=backend, model=model, base_url=base_url,
                 batch_size=batch_size, reasoning_effort=reasoning_effort, glossary=glossary_entries,
                 unload_after=unload_after, force_translate=force_translate, protected=protected_inputs,
+                on_batch_progress=batch_progress if on_progress is not None else None,
+                cancel_event=cancel_event,
             )
+            if l3_hit or not sources.units:
+                total = len(range(0, len(sources.units), batch_size))
+                batch_progress(total, total, l3_hit, "Translations ready.")
             report_progress("L4 · Export subtitles")
+            _check_cancelled(cancel_event)
             outputs, l4_hit = _render(
                 work, source, translated, sources, srt_format=srt_format, style=style,
                 margin_v=margin_v, font=font, max_cue_chars=max_cue_chars, resolution=resolution,
                 out_dir=out_dir, reuse=True, protected=protected_inputs,
             )
+            _emit_progress(on_progress, "l4_render", 1, 1, l4_hit, "Subtitles exported.")
+            _check_cancelled(cancel_event)
             burned = None
             if burn:
                 report_progress("Burn · Encode video")
+                _check_cancelled(cancel_event)
                 burned = _burn(video, work, ass=outputs["ass"],
                                out=outputs["ass"].with_suffix(".subja.mp4"))
+                _emit_progress(on_progress, "burn", 1, 1, message="Video encoded.")
+                _check_cancelled(cancel_event)
         except (Exception, KeyboardInterrupt):
             manifest = work.read_manifest()
             work.write_manifest({**manifest, "status": "incomplete"})
@@ -364,11 +433,48 @@ def _work_for(input_path, work_dir) -> WorkDir:
     return WorkDir(resolve_work_dir(source, work_dir))
 
 
+def _load_committed_translation(work: WorkDir) -> tuple[dict[str, Any], str, TranslatedUnitsDocument]:
+    missing = "Missing or invalid L3 translations. Run subja run first."
+    if not work.manifest_path.is_file():
+        raise PipelineError(missing)
+    manifest = work.read_manifest()
+    entry = manifest["layers"].get("l3_translate")
+    binding = entry.get("binding_hash") if isinstance(entry, dict) else None
+    if not isinstance(binding, str) or not binding.strip():
+        raise PipelineError(missing)
+    artifact = entry.get("artifact_path")
+    if (
+        not isinstance(artifact, str)
+        or (work.root / artifact).resolve() != work.translated_path.resolve()
+    ):
+        raise PipelineError(missing)
+    translated = work.load_translated_units(expected_binding_hash=binding)
+    if translated is None:
+        raise PipelineError(missing)
+    return manifest, binding, translated
+
+
+def _matching_sources(work: WorkDir, translated: TranslatedUnitsDocument) -> SourceUnitsDocument | None:
+    sources = work.load_source_units()
+    return sources if sources is not None and sources.source_digest == translated.source_digest else None
+
+
+def _read_qc(work: WorkDir) -> dict[str, Any] | None:
+    try:
+        qc = read_json_file(work.qc_path)
+    except SchemaError:
+        return None
+    return qc if isinstance(qc, dict) else None
+
+
 def render_pipeline(
     input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None,
     font=None, max_cue_chars=None, resolution=None, out_dir=None,
+    on_progress: Callable[[ProgressEvent], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> PipelineResult:
     """Export L3 translations with new presentation options and zero inference."""
+    _check_cancelled(cancel_event)
     work = _work_for(input_path, work_dir)
     if not work.root.is_dir():
         raise PipelineError("Missing L3 translations. Run subja run first.")
@@ -377,30 +483,170 @@ def render_pipeline(
             stack.enter_context(work.lock(create=False))
         except WorkDirNotFoundError:
             raise PipelineError("Missing L3 translations. Run subja run first.") from None
-        if not work.manifest_path.is_file():
-            raise PipelineError("Missing or invalid L3 translations. Run subja run first.")
-        manifest = work.read_manifest()
-        entry = manifest["layers"].get("l3_translate")
-        binding = entry.get("binding_hash") if isinstance(entry, dict) else None
-        if not isinstance(binding, str) or not binding:
-            raise PipelineError("Missing or invalid L3 translations. Run subja run first.")
-        translated = work.load_translated_units(expected_binding_hash=binding)
-        if translated is None:
-            raise PipelineError("Missing or invalid L3 translations. Run subja run first.")
+        manifest, _, translated = _load_committed_translation(work)
         input_info = manifest.get("input", {})
         source = Path(input_path)
         if source.resolve() == work.root.resolve():
             recorded = input_info.get("path")
             source = Path(recorded) if recorded else source.with_name(source.name.removesuffix(".work"))
-        sources = work.load_source_units()
-        if sources and sources.source_digest != translated.source_digest:
-            sources = None
+        sources = _matching_sources(work, translated)
+        _check_cancelled(cancel_event)
         outputs, _ = _render(
             work, source, translated, sources, srt_format=srt_format, style=style,
             margin_v=margin_v, font=font, max_cue_chars=max_cue_chars, resolution=resolution,
             out_dir=out_dir, protected=(Path(input_info["srt_path"]),) if "srt_path" in input_info else (),
         )
+        _emit_progress(on_progress, "l4_render", 1, 1, message="Subtitles exported.")
+        _check_cancelled(cancel_event)
     return PipelineResult(work.root, outputs)
+
+
+def preview_render_pipeline(
+    input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None,
+    font=None, max_cue_chars=None, resolution=None,
+) -> dict[str, Any]:
+    """Typeset a committed translation for preview without exporting files."""
+    work = _work_for(input_path, work_dir)
+    if not work.root.is_dir():
+        raise PipelineError("Missing L3 translations. Run subja run first.")
+    if not work.manifest_path.is_file():
+        raise PipelineError("Missing or invalid L3 translations. Run subja run first.")
+    try:
+        with work.lock(create=False):
+            _, _, translated = _load_committed_translation(work)
+            sources = _matching_sources(work, translated)
+            mode, max_cue_chars, ass_style = _render_settings(
+                work, sources, srt_format=srt_format, style=style, margin_v=margin_v, font=font,
+                max_cue_chars=max_cue_chars, resolution=resolution,
+            )
+            qc = _read_qc(work)
+    except WorkDirNotFoundError:
+        raise PipelineError("Missing L3 translations. Run subja run first.") from None
+    except (CacheCorruptionError, ValueError) as exc:
+        raise PipelineError(redact_secrets(str(exc))) from None
+
+    cues = typeset.typeset_translated_units(
+        translated.units, mode=mode, max_cue_chars=max_cue_chars,
+        pause_anchors_ms=(sources.pause_anchors_ms or None) if sources else None,
+    )
+    by_id = {unit.id: unit.index for unit in translated.units}
+    starts = [unit.start_ms for unit in translated.units]
+    ends = [unit.end_ms for unit in translated.units]
+    rows = []
+    for cue in cues:
+        base_id = cue.id
+        while base_id not in by_id and (suffix := re.search(r"-p\d+(?:-split)*$", base_id)):
+            base_id = base_id[:suffix.start()]
+        first = bisect_right(ends, cue.start_ms)
+        last = bisect_left(starts, cue.end_ms)
+        indices = {unit.index for unit in translated.units[first:last]}
+        if base_id in by_id:
+            indices.add(by_id[base_id])
+        lines = cue.text.split("\n")
+        rows.append({
+            "id": cue.id, "start_ms": cue.start_ms, "end_ms": cue.end_ms, "zh_text": cue.text,
+            "source_text": cue.source_text, "lines": lines, "max_line_chars": max(map(len, lines)),
+            "source_indices": sorted(indices),
+        })
+    return _safe_data({
+        "units": [unit.to_dict() for unit in translated.units],
+        "rows": rows,
+        "stats": {
+            "cue_count": len(rows),
+            "max_line_chars": max((row["max_line_chars"] for row in rows), default=0),
+            "two_line_ratio": sum(len(row["lines"]) == 2 for row in rows) / len(rows) if rows else 0.0,
+            "three_line_count": sum(len(row["lines"]) >= 3 for row in rows),
+        },
+        "resolution": {"width": ass_style.width, "height": ass_style.height},
+        "style": style, "srt_format": srt_format, "mode": mode, "max_cue_chars": max_cue_chars,
+        "font": {"name": ass_style.font, "scale": ass_style.font_scale, "ass_style": asdict(ass_style)},
+        "qc": qc,
+    })
+
+
+def _edited_translation_qc(
+    work: WorkDir, translated: TranslatedUnitsDocument, sources: SourceUnitsDocument | None,
+) -> dict[str, Any]:
+    metadata = read_json_file(work.media_json_path) if work.media_json_path.is_file() else {}
+    duration_ms = metadata.get("duration_ms") if isinstance(metadata, dict) else None
+    if type(duration_ms) is not int or duration_ms < 0:
+        duration_ms = 0
+    asr = work.load_asr_document() if not duration_ms or sources is None else None
+    if not duration_ms:
+        duration_ms = asr.duration_ms if asr else 0
+    language = sources.language if sources else (asr.language if asr else "ja")
+    source_units = sources.units if sources else tuple(
+        SourceUnit(unit.id, unit.index, unit.start_ms, unit.end_ms, unit.source_text, language,
+                   "tight", anchors=unit.anchors)
+        for unit in translated.units
+    )
+    qc = translator.translation_qc(source_units, translated.units, duration_ms, language).to_dict()
+    previous = (_read_qc(work) or {}).get("issues")
+    issues = {(issue["code"], issue["id"], issue.get("range")): issue for issue in qc["issues"]}
+    if isinstance(previous, list):
+        for issue in previous:
+            if not isinstance(issue, dict):
+                continue
+            code, unit_id, time_range = issue.get("code"), issue.get("id"), issue.get("range")
+            if (
+                isinstance(code, str) and code.startswith("ASR_")
+                and (unit_id is None or isinstance(unit_id, str))
+                and (time_range is None or isinstance(time_range, str))
+            ):
+                issues.setdefault((code, unit_id, time_range), issue)
+    qc["issues"] = list(issues.values())
+    if any(code not in translator.NON_BLOCKING_QC_CODES for code, _, _ in issues):
+        qc["status"] = "NEEDS_ATTENTION"
+    else:
+        qc["status"] = "PASS_WITH_WARNINGS" if issues else "PASS"
+    return _safe_data(qc)
+
+
+def update_translations_pipeline(
+    input_path: str | Path, edits: Mapping[int, str], *, work_dir=None,
+) -> dict[str, Any]:
+    """Update cue text while preserving the committed L3 binding and timeline."""
+    work = _work_for(input_path, work_dir)
+    if not work.root.is_dir():
+        raise PipelineError("Missing L3 translations. Run subja run first.")
+    try:
+        with work.entry_lock(), work.lock(entry_locked=True, create=False):
+            manifest, binding, translated = _load_committed_translation(work)
+            if not isinstance(edits, Mapping):
+                raise PipelineError("Translation edits must map cue indices to text.")
+            texts = {}
+            for index, value in edits.items():
+                if type(index) is not int or not 0 <= index < len(translated.units):
+                    raise PipelineError("Translation edit index must identify an existing cue.")
+                if not isinstance(value, str) or not value.strip():
+                    raise PipelineError("Translation edit text must be a non-empty string.")
+                texts[index] = redact_secrets(value)
+            units = tuple(
+                replace(unit, text=texts[unit.index]) if unit.index in texts else unit
+                for unit in translated.units
+            )
+            updated = replace(translated, units=units)
+            qc = _edited_translation_qc(work, updated, _matching_sources(work, translated))
+            original = work.translated_path.read_bytes()
+            atomic_write_json(work.translated_path, updated.to_dict())
+            recorded = False
+            try:
+                work.record_layer_state(
+                    "l3_translate", binding_hash=binding, artifact_path=work.translated_path,
+                    extra={"source_digest": updated.source_digest, "unit_count": len(updated.units)},
+                )
+                recorded = True
+                atomic_write_json(work.qc_path, qc)
+            except Exception:
+                atomic_write_bytes(work.translated_path, original)
+                if recorded:
+                    work.write_manifest(manifest)
+                raise
+    except WorkDirNotFoundError:
+        raise PipelineError("Missing L3 translations. Run subja run first.") from None
+    except (CacheCorruptionError, ValueError) as exc:
+        raise PipelineError(redact_secrets(str(exc))) from None
+    return {"unit_count": len(units), "updated_count": len(texts), "qc": qc}
 
 
 def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="veryfast",
@@ -423,8 +669,11 @@ def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="ver
 def burn_pipeline(
     video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast",
     threads=0, audio_codec="aac",
+    on_progress: Callable[[ProgressEvent], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> Path:
     """Encode a video using an explicit ASS or the latest cached/local ASS."""
+    _check_cancelled(cancel_event)
     video = Path(video)
     work = WorkDir(resolve_work_dir(video, work_dir))
     with ExitStack() as stack:
@@ -433,8 +682,12 @@ def burn_pipeline(
                 stack.enter_context(work.lock(create=False))
             except WorkDirNotFoundError:
                 pass
-        return _burn(video, work, ass=ass, out=out, crf=crf, preset=preset,
-                     threads=threads, audio_codec=audio_codec)
+        _check_cancelled(cancel_event)
+        output = _burn(video, work, ass=ass, out=out, crf=crf, preset=preset,
+                       threads=threads, audio_codec=audio_codec)
+        _emit_progress(on_progress, "burn", 1, 1, message="Video encoded.")
+        _check_cancelled(cancel_event)
+        return output
 
 
 def _doctor_path(resolve, *args) -> dict:

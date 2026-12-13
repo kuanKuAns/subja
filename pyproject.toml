@@ -32,6 +32,9 @@ dependencies = [
     "platformdirs",
 ]
 
+[project.optional-dependencies]
+web = ["fastapi>=0.115,<1.0", "uvicorn>=0.32,<1.0"]
+
 [project.urls]
 Homepage = "https://github.com/kuanKuAns/subja"
 Repository = "https://github.com/kuanKuAns/subja"

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
+from threading import Event
 from typing import Any
 
 import httpx
@@ -12,7 +13,10 @@ from ..cache import WorkDir, atomic_write_json
 from ..config import get_openai_api_key, redact_secrets, resolve_model, resolve_openai_base_url
 from ..core.translator import parse_batch_translations
 from ..schema import SourceUnit, TranslatedUnit
-from ._translation import TranslationError, Usage, checked_batch_size, translate_batches
+from ._translation import (
+    TranslationCancelledError, TranslationError, Usage, check_cancelled, checked_batch_size,
+    translate_batches,
+)
 
 CLOUD_MAX_SPLIT_DEPTH = 2
 
@@ -51,10 +55,13 @@ def translate(
     glossary: Sequence[Mapping[str, str]] | None = None,
     work_dir: WorkDir | None = None, binding_hash: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    on_batch_progress: Callable[[int, int, bool, str], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> tuple[TranslatedUnit, ...]:
     key = get_openai_api_key()
     secrets = (key,)
     try:
+        check_cancelled(cancel_event)
         model = resolve_model(model, backend="openai")
         url = resolve_openai_base_url(base_url)
         if reasoning_effort not in ("", "low", "medium", "high"):
@@ -71,6 +78,7 @@ def translate(
             def complete(payload: dict[str, Any], indices: list[int]) -> dict[int, str]:
                 # payload is a new copy of the template for this batch, split, or clean retry.
                 while True:
+                    check_cancelled(cancel_event)
                     usage.requests_total += 1
                     response = client.post(f"{url}/chat/completions", json=payload)
                     field = _unsupported_field(response, payload)
@@ -93,9 +101,12 @@ def translate(
                     sources, batch_size=batch_size, glossary=glossary, work_dir=work_dir,
                     binding_hash=binding_hash, template=template, complete=complete, usage=usage,
                     max_split_depth=CLOUD_MAX_SPLIT_DEPTH, retry_options={}, secrets=secrets,
+                    on_batch_progress=on_batch_progress, cancel_event=cancel_event,
                 )
             finally:
                 if work_dir is not None and binding_hash:
                     atomic_write_json(work_dir.usage_path, asdict(usage))
+    except TranslationCancelledError:
+        raise
     except (RuntimeError, ValueError, OSError, httpx.HTTPError, httpx.InvalidURL) as exc:
         raise TranslationError(redact_secrets(str(exc), secrets)) from None

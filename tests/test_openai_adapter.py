@@ -1,5 +1,6 @@
 import json
 import traceback
+from threading import Event
 
 import httpx
 import pytest
@@ -24,6 +25,54 @@ def response(indices, text="星舟划过夜空", *, usage=None, bare=False):
     return httpx.Response(200, json={
         "choices": [{"message": {"content": json.dumps(content)}}], "usage": usage,
     })
+
+
+@pytest.mark.parametrize("failure", ["backoff", "unsupported_field"])
+def test_batch_progress_and_cooperative_cancellation(tmp_path, monkeypatch, failure):
+    work = WorkDir(tmp_path / "clip.work")
+    cancel = Event()
+    progress, calls, delays = [], [], []
+    monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "Batch")
+
+    def wait(delay):
+        delays.append(delay)
+        cancel.set()
+        return True
+
+    monkeypatch.setattr(cancel, "wait", wait)
+    monkeypatch.setattr(_translation.time, "sleep", lambda _: pytest.fail("Use Event.wait for backoff"))
+
+    def handler(request):
+        _, _, indices = unpack(request)
+        calls.extend(indices)
+        if indices == [0]:
+            return response(indices)
+        if failure == "unsupported_field":
+            cancel.set()
+            return httpx.Response(422, text="response_format")
+        return httpx.Response(429)
+
+    def report(*event):
+        progress.append(event)
+
+    options = dict(batch_size=1, work_dir=work, binding_hash="binding",
+                   on_batch_progress=report, cancel_event=cancel)
+    with pytest.raises(openai_compat.TranslationCancelledError):
+        openai_compat.translate(sources(2), transport=httpx.MockTransport(handler), **options)
+    assert calls == [0, 1]
+    assert delays == ([0.25] if failure == "backoff" else [])
+    assert progress == [(1, 2, False, "[REDACTED] 1/2 translated.")]
+    saved = work.batch_path(0).read_bytes()
+    assert not work.batch_path(1).exists()
+
+    cancel.clear()
+    output = openai_compat.translate(
+        sources(2), transport=httpx.MockTransport(lambda req: response(unpack(req)[2])), **options,
+    )
+    assert progress[1:] == [(1, 2, True, "[REDACTED] 1/2 restored from cache."),
+                            (2, 2, False, "[REDACTED] 2/2 translated.")]
+    assert work.batch_path(0).read_bytes() == saved
+    assert [unit.index for unit in output] == [0, 1]
 
 
 @pytest.mark.parametrize("effort", ["", "medium"])

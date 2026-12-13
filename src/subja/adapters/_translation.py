@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from threading import Event
 from typing import Any
 
 import httpx
@@ -24,6 +25,15 @@ from ..schema import (
 
 class TranslationError(RuntimeError):
     """A translation request or batch could not be completed."""
+
+
+class TranslationCancelledError(TranslationError):
+    """Translation was cancelled at a request or batch boundary."""
+
+
+def check_cancelled(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TranslationCancelledError("Translation cancelled.")
 
 
 @dataclass
@@ -58,7 +68,10 @@ def translate_batches(
     max_split_depth: int | None,
     retry_options: dict[str, Any],
     secrets: tuple[str, ...] = (),
+    on_batch_progress: Callable[[int, int, bool, str], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> tuple[TranslatedUnit, ...]:
+    check_cancelled(cancel_event)
     if (work_dir is None) != (binding_hash is None) or binding_hash == "":
         raise ValueError("Batch caching requires both work_dir and a non-empty binding_hash.")
     if not sources:
@@ -88,6 +101,7 @@ def translate_batches(
         payload: dict[str, Any], indices: list[int], depth: int, attempts: int = 3,
     ) -> dict[int, str] | None:
         for attempt in range(attempts):
+            check_cancelled(cancel_event)
             try:
                 return complete(payload, indices)
             except httpx.HTTPStatusError as exc:
@@ -105,8 +119,13 @@ def translate_batches(
             if not retryable:
                 break
             if attempt + 1 < attempts:
-                time.sleep(0.25 * 2 ** attempt)
+                delay = 0.25 * 2 ** attempt
+                if cancel_event is None:
+                    time.sleep(delay)
+                elif cancel_event.wait(delay):
+                    raise TranslationCancelledError("Translation cancelled.")
                 usage.retries_total += 1
+        check_cancelled(cancel_event)
         if splittable and len(indices) > 1 and (max_split_depth is None or depth < max_split_depth):
             return None
         raise TranslationError(redact_secrets(reason, secrets))
@@ -127,6 +146,7 @@ def translate_batches(
 
         stray = find_stray_english_words(batch, translated, glossary) if language == "ja" else {}
         for index, words in stray.items():
+            check_cancelled(cancel_event)
             single = [items[index]]
             clean_payload = {
                 **template, **retry_options,
@@ -137,6 +157,8 @@ def translate_batches(
             }
             try:
                 fixed = request(clean_payload, [index], depth, attempts=1)
+            except TranslationCancelledError:
+                raise
             except TranslationError:
                 continue
             if fixed is not None and len(find_stray_english_words(single, fixed, glossary).get(index, ())) < len(words):
@@ -153,7 +175,17 @@ def translate_batches(
 
     batch_starts = range(0, len(sources), batch_size)
     usage.batches_initial = len(batch_starts)
+
+    def report_batch(batch_index: int, cache_hit: bool) -> None:
+        if on_batch_progress is not None:
+            completed, total = batch_index + 1, len(batch_starts)
+            outcome = "restored from cache" if cache_hit else "translated"
+            message = redact_secrets(f"Batch {completed}/{total} {outcome}.", secrets)
+            on_batch_progress(completed, total, cache_hit, message)
+        check_cancelled(cancel_event)
+
     for batch_index, start in enumerate(batch_starts):
+        check_cancelled(cancel_event)
         end = min(start + batch_size, len(sources))
         cached = work_dir.load_translation_batch(
             batch_index, expected_binding_hash=binding_hash,
@@ -172,10 +204,12 @@ def translate_batches(
                 append_units(units)
                 if units != cached.units:
                     work_dir.save_translation_batch(replace(cached, units=units))
+                report_batch(batch_index, True)
                 continue
         translate_chunk(start, end)
         if work_dir is not None:
             work_dir.save_translation_batch(TranslationBatchDocument(
                 batch_index, start, end, binding_hash, tuple(result[start:end]),
             ))
+        report_batch(batch_index, False)
     return tuple(result)
