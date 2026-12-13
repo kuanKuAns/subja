@@ -1,0 +1,258 @@
+"""Offline API coverage using real synthetic cache and subtitle artifacts."""
+
+import os
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient
+
+from subja import __version__, pipeline
+from subja.cache import LAYER_ORDER, WorkDir, atomic_write_json, sha256_file
+from subja.core.render import parse_srt
+from subja.schema import TranslatedUnit, TranslatedUnitsDocument, read_json_file
+from subja.web import create_app, run_web_server
+from subja.web.schemas import UpdateTranslationsRequest
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fictional media")
+    work = WorkDir(tmp_path / "clip.mp4.work")
+    units = (TranslatedUnit("u-000001", 0, 1000, 2700, "古い剣。", "这是旧剣。"),
+             TranslatedUnit("u-000002", 1, 4000, 5900, "門を開けよう。", "开门。"))
+    document = TranslatedUnitsDocument(units, "synthetic-source", "synthetic-binding")
+    with work.lock():
+        work.ensure_layout()
+        manifest = work.read_manifest()
+        manifest.update(input={"path": str(video), "srt_path": str(tmp_path / "checked.srt")}, status="complete")
+        work.write_manifest(manifest)
+        atomic_write_json(work.media_json_path, {"width": 1280, "height": 720, "duration_ms": 6000})
+        atomic_write_json(work.translated_path, document.to_dict())
+        atomic_write_json(work.qc_path, {"status": "PASS", "issues": []})
+        atomic_write_json(work.usage_path, {"input_tokens": 11})
+        work.record_layer_state("l3_translate", binding_hash=document.binding_hash, artifact_path=work.translated_path)
+    monkeypatch.setattr(pipeline, "detect_cjk_font", lambda font: (font or "SimHei", 0.82))
+    for module, function in ((pipeline.ollama, "translate"), (pipeline.openai_compat, "translate"),
+                             (pipeline.whisper, "run_whisper_asr"), (pipeline.media, "probe_media")):
+        monkeypatch.setattr(module, function, Mock(side_effect=AssertionError("Unexpected external call")))
+    return video, work
+
+
+def test_index_health_and_server_entry(tmp_path, monkeypatch):
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert "<h1>subja</h1>" in client.get("/").text
+        assert client.get("/api/health").json() == {
+            "status": "ok", "version": __version__, "root_name": tmp_path.name,
+        }
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<h1>Synthetic index</h1>")
+    app = create_app(root=tmp_path, static_dir=static)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        response = client.get("/")
+        assert response.text == "<h1>Synthetic index</h1>"
+        assert response.headers["content-type"].startswith("text/html")
+
+    run = Mock()
+    timer = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr("subja.web.server.threading.Timer", timer)
+    run_web_server(root=tmp_path, host="::1", port=9123, open_browser=False, static_dir=static)
+    timer.assert_not_called()
+    assert run.call_args.kwargs["host"] == "::1" and run.call_args.kwargs["port"] == 9123
+    run_web_server(root=tmp_path, host="::1", port=9123)
+    assert timer.call_args.kwargs["args"] == ("http://[::1]:9123/",)
+    timer.return_value.start.assert_called_once()
+    timer.return_value.cancel.assert_called_once()
+
+
+def test_doctor_passes_urls_and_confines_configured_credentials(tmp_path, monkeypatch):
+    mock_doctor = Mock(return_value={"ffprobe": {"available": True, "path": str(tmp_path / "ffprobe")},
+                                     "openai": {"error": "Bearer synthetic-token"}})
+    monkeypatch.setattr(pipeline, "run_doctor", mock_doctor)
+    monkeypatch.setenv("SUBJA_OPENAI_BASE_URL", "https://gateway.invalid/v1")
+    monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "synthetic-key")
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        urls = {"ollama_url": "http://model.invalid", "openai_base_url": "https://gateway.invalid/v1"}
+        response = client.get("/api/doctor", params=urls)
+        mock_doctor.assert_called_once_with(**urls)
+        assert response.json() == {"ffprobe": {"available": True, "path": "[PATH]"},
+                                   "openai": {"error": "[REDACTED]"}}
+        assert client.get("/api/doctor", params={"openai_base_url": "https://other.invalid"}).status_code == 400
+        mock_doctor.assert_called_once()
+
+
+def test_ollama_models_offline(tmp_path, monkeypatch):
+    def tags(request):
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        if request.url.host == "unreachable.invalid":
+            raise httpx.ConnectError("Synthetic connection failure", request=request)
+        if request.url.host == "error.invalid":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"models": [{"name": "synthetic:1"}, {"name": "qwen4:35b-a3b"}, "bad", {}]})
+
+    monkeypatch.setenv("SUBJA_OLLAMA_URL", "http://models.invalid")
+    monkeypatch.setenv("SUBJA_MODEL", "synthetic:1")
+    app = create_app(root=tmp_path, ollama_transport=httpx.MockTransport(tags))
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/ollama/models").json() == {
+            "models": ["synthetic:1", "qwen4:35b-a3b"], "configured_model": "synthetic:1",
+            "recommended": "qwen4:35b-a3b", "error": None, "reachable": True,
+        }
+        monkeypatch.delenv("SUBJA_MODEL")
+        assert client.get("/api/ollama/models").json()["configured_model"] is None
+        for host in ("error.invalid", "unreachable.invalid"):
+            response = client.get("/api/ollama/models", params={"ollama_url": f"http://{host}"})
+            assert response.status_code == 200
+            assert not response.json()["reachable"] and response.json()["models"] == [] and response.json()["error"]
+        for url in ("ftp://models.invalid", "http://name:private@models.invalid", "http://models.invalid:abc"):
+            assert client.get("/api/ollama/models", params={"ollama_url": url}).status_code == 400
+
+
+def test_files_and_workspace_are_read_only(tmp_path, workspace):
+    video, work = workspace
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "captions.srt").touch()
+    (sub / "notes.json").touch()
+    (sub / "notes.txt").touch()
+    (sub / ".subja.lock").touch()
+    (sub / ".clip.mp4.work.subja.lock").touch()
+    (sub / "foreign.mp4").symlink_to(tmp_path.parent / "missing.mp4")
+    for suffix in (".zh.srt", ".bilingual.srt", ".ass", ".subja.mp4"):
+        (tmp_path / f"clip{suffix}").touch()
+    uninitialized = sub / "other.mkv"
+    uninitialized.touch()
+    work.lock_path.unlink(missing_ok=True)
+    work.root.with_name(f".{work.root.name}.subja.lock").unlink(missing_ok=True)
+    before = set(tmp_path.rglob("*"))
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        response = client.get("/api/files")
+        result = response.json()
+        assert result["path"] == "." and str(tmp_path) not in response.text
+        entries = {entry["name"]: entry for entry in result["entries"]}
+        assert entries[video.name] == {"name": video.name, "path": video.name, "kind": "video",
+                                       "work_dir": work.root.name, "has_work_dir": True}
+        assert entries[work.root.name]["kind"] == "work_dir"
+        assert entries["sub"]["kind"] == "directory"
+        listing = client.get("/api/files", params={"path": "sub"}).json()
+        assert {entry["path"] for entry in listing["entries"]} == {"sub/other.mkv", "sub/captions.srt", "sub/notes.json"}
+        info = client.get("/api/workspace", params={"path": work.root.name})
+        data = info.json()
+        assert data["exists"] and data["manifest"]["input"] == {"path": video.name, "srt_path": "checked.srt"}
+        assert list(data["layers"]) == list(LAYER_ORDER)
+        assert data["layers"]["l3_translate"]["complete"]
+        assert data["layers"]["l3_translate"]["metadata"]["artifact_path"] == f"{work.root.name}/l3_translate/translated.json"
+        assert data["qc"]["status"] == "PASS" and data["usage"]["input_tokens"] == 11
+        assert set(data["outputs"]) == {"clip.zh.srt", "clip.bilingual.srt", "clip.ass", "clip.subja.mp4"}
+        assert str(tmp_path) not in info.text
+        assert client.get(data["media_url"]).content == video.read_bytes()
+        assert client.get("/api/workspace", params={"path": video.name}).json()["media_id"] == data["media_id"]
+        uninitialized_info = client.get("/api/workspace", params={"path": "sub/other.mkv"}).json()
+        assert not uninitialized_info["exists"] and uninitialized_info["manifest"] is None
+        assert uninitialized_info["media_url"]
+        assert client.get("/api/workspace", params={"path": "sub/captions.srt"}).json()["media_url"] is None
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_preview_and_edit_keep_timeline(tmp_path, workspace):
+    _, work = workspace
+    target = {"target_path": work.root.name}
+    hashes = {path: sha256_file(path) for path in tmp_path.rglob("*") if path.is_file()}
+    translation = work.load_translated_units()
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        response = client.post("/api/workspace/preview", json=target | {"resolution": " 1280 X 720 ", "style": "cc_box"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["resolution"] == {"width": 1280, "height": 720} and data["font"]["scale"] == 0.82
+        assert data["rows"][0]["zh_text"] == "这是旧剑。" and data["stats"]["cue_count"] == 2
+        assert data["qc"]["status"] == "PASS"
+        assert {path: sha256_file(path) for path in tmp_path.rglob("*") if path.is_file()} == hashes
+
+        for edits in ({}, {"false": "错"}, {"-1": "错"}, {"0": " "}, {"0": "改", "00": "改"}):
+            assert client.patch("/api/workspace/translations", json=target | {"edits": edits}).status_code == 422
+        with pytest.raises(ValueError):
+            UpdateTranslationsRequest(**target, edits={False: "错"})
+        assert client.patch("/api/workspace/translations", json=target | {"edits": {99: "超界"}}).status_code == 400
+        response = client.patch("/api/workspace/translations", json=target | {"edits": {0: "找到了旧剑。"}})
+        assert response.status_code == 200
+        assert response.json() == {"unit_count": 2, "updated_count": 1, "qc": read_json_file(work.qc_path)}
+        assert sha256_file(work.qc_path) != hashes[work.qc_path]
+        edited = work.load_translated_units()
+        assert edited.units[0].text == "找到了旧剑。"
+        assert [unit.to_dict() | {"text": ""} for unit in edited.units] == [
+            unit.to_dict() | {"text": ""} for unit in translation.units
+        ]
+        assert edited.binding_hash == translation.binding_hash
+
+
+def test_render_checks_destination_and_clean_confirms(tmp_path, workspace):
+    video, work = workspace
+    target = {"target_path": work.root.name}
+    outside = tmp_path.parent / "outside.mp4"
+    (tmp_path / "escape").symlink_to(tmp_path.parent, target_is_directory=True)
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        for out_dir in ("../outside", "escape/new"):
+            assert client.post("/api/workspace/render", json=target | {"out_dir": out_dir}).status_code == 403
+        manifest = work.read_manifest()
+        manifest["input"]["path"] = str(outside)
+        work.write_manifest(manifest)
+        assert client.get("/api/workspace", params={"path": work.root.name}).json()["manifest"]["input"]["path"] == outside.name
+        assert client.post("/api/workspace/render", json=target).status_code == 403
+        manifest["input"]["path"] = str(video)
+        work.write_manifest(manifest)
+
+        out = tmp_path / "exports"
+        out.mkdir()
+        escaped_output = out / "clip.ass"
+        escaped_output.symlink_to(tmp_path.parent / "missing.ass")
+        assert client.post("/api/workspace/render", json=target | {"out_dir": out.name}).status_code == 403
+        escaped_output.unlink()
+        temp = out / f"clip.ass.tmp.{os.getpid()}"
+        temp.symlink_to(tmp_path.parent / "missing.ass")
+        assert client.post("/api/workspace/render", json=target | {"out_dir": out.name}).status_code == 403
+        temp.unlink()
+        response = client.post("/api/workspace/render", json=target | {"out_dir": out.name})
+        assert response.status_code == 200
+        assert response.json()["outputs"] == {"zh": "exports/clip.zh.srt", "bilingual": "exports/clip.bilingual.srt",
+                                               "ass": "exports/clip.ass"}
+        assert parse_srt((out / "clip.zh.srt").read_text())[0].text == "这是旧剑。"
+        assert "PlayResX: 1280" in (out / "clip.ass").read_text()
+
+        assert client.post("/api/workspace/clean", json=target).json() == {
+            "dry_run": True, "paths": [f"{work.root.name}/l4_render"],
+        }
+        assert client.post("/api/workspace/clean", json=target | {"dry_run": False}).status_code == 400
+        assert client.post("/api/workspace/clean", json=target | {"dry_run": False, "confirm": 1}).status_code == 422
+        assert work.l4_dir.is_dir()
+        response = client.post("/api/workspace/clean", json=target | {"dry_run": False, "confirm": True})
+        assert response.json() == {"dry_run": False, "paths": [f"{work.root.name}/l4_render"]}
+        assert not work.l4_dir.exists() and work.translated_path.is_file() and (out / "clip.ass").is_file()
+
+
+@pytest.mark.parametrize("route,body", [
+    ("/api/jobs/run", {"input_path": "clip.mp4", "batch_size": True}),
+    ("/api/jobs/run", {"input_path": " ", "threads": 2}),
+    ("/api/jobs/run", {"input_path": "clip.mp4", "threads": "2"}),
+    ("/api/jobs/run", {"input_path": "clip.mp4", "batch_size": 51}),
+    ("/api/jobs/burn", {"video_path": "clip.mp4", "crf": True}),
+    ("/api/jobs/burn", {"video_path": "clip.mp4", "audio_codec": " "}),
+    ("/api/workspace/preview", {"target_path": "clip.mp4", "max_cue_chars": False}),
+    ("/api/workspace/preview", {"target_path": "clip.mp4", "margin_v": 301}),
+    ("/api/workspace/render", {"target_path": "clip.mp4", "resolution": "20x20"}),
+    ("/api/workspace/clean", {"target_path": "clip.mp4", "layer": "l5"}),
+])
+def test_strict_requests(tmp_path, route, body):
+    app = create_app(root=tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.post(route, json=body).status_code == 422
