@@ -12,7 +12,84 @@ const stages = {
   l4_render: 'L4 导出',
   burn: '硬字幕压制',
 };
+const layerShortNames = {
+  l1_asr: 'L1',
+  l2_segment: 'L2',
+  l3_translate: 'L3',
+  l4_render: 'L4',
+};
 const videoPath = /\.(?:mp4|mkv|mov|webm|m4v|avi)$/i;
+const SVG_NS = byId('brand-icon').namespaceURI;
+const THEME_KEY = 'subja_theme';
+const SIDEBAR_KEY = 'subja_sidebar_collapsed';
+
+const ICONS = {
+  directory: [
+    ['path', { d: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.5h7A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z' }],
+  ],
+  video: [
+    ['rect', { x: '3', y: '5', width: '18', height: '14', rx: '3' }],
+    ['path', { d: 'M10 9.5l5 2.5-5 2.5z' }],
+  ],
+  subtitle: [
+    ['rect', { x: '3', y: '5', width: '18', height: '14', rx: '2.5' }],
+    ['path', { d: 'M7 11h10M7 15h6' }],
+  ],
+  work_dir: [
+    ['path', { d: 'M12 3l8 4.5v9L12 21l-8-4.5v-9z' }],
+    ['path', { d: 'M12 12l8-4.5M12 12v9M12 12L4 7.5' }],
+  ],
+  json: [
+    ['path', { d: 'M8 4c-1.5 0-2 .8-2 2v3.5C6 10.8 5 12 4 12c1 0 2 1.2 2 2.5V18c0 1.2.5 2 2 2' }],
+    ['path', { d: 'M16 4c1.5 0 2 .8 2 2v3.5c0 1.3 1 2.5 2 2.5-1 0-2 1.2-2 2.5V18c0 1.2-.5 2-2 2' }],
+  ],
+  preview: [
+    ['path', { d: 'M5 4.5l14 7.5-14 7.5z' }],
+  ],
+  toJob: [
+    ['path', { d: 'M12 5v14M5 12h14' }],
+  ],
+  browse: [
+    ['path', { d: 'M7 17L17 7M9 7h8v8' }],
+  ],
+  copy: [
+    ['rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }],
+    ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+  ],
+  sun: [
+    ['circle', { cx: '12', cy: '12', r: '4' }],
+    ['path', { d: 'M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4' }],
+  ],
+  moon: [
+    ['path', { d: 'M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z' }],
+  ],
+  collapse: [
+    ['rect', { x: '3', y: '4', width: '18', height: '16', rx: '3' }],
+    ['path', { d: 'M9 4v16M15.5 9.5L13 12l2.5 2.5' }],
+  ],
+  expand: [
+    ['rect', { x: '3', y: '4', width: '18', height: '16', rx: '3' }],
+    ['path', { d: 'M9 4v16M13.5 9.5L16 12l-2.5 2.5' }],
+  ],
+};
+
+function svgIcon(name, className) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+  for (const [tag, attrs] of ICONS[name] ?? []) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [key, val] of Object.entries(attrs)) shape.setAttribute(key, val);
+    svg.append(shape);
+  }
+  return svg;
+}
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -26,6 +103,72 @@ function button(text, handler, className) {
   element.type = 'button';
   element.addEventListener('click', handler);
   return element;
+}
+
+function iconButton(iconName, label, handler, className) {
+  const btn = button(undefined, handler, className);
+  btn.append(svgIcon(iconName));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  return btn;
+}
+
+function readPref(key, fallback = '') {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writePref(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or private mode restrictions.
+  }
+}
+
+function applyTheme(theme) {
+  const light = theme === 'light';
+  if (light) document.documentElement.dataset.theme = 'light';
+  else delete document.documentElement.dataset.theme;
+  byId('color-scheme-meta').content = light ? 'light' : 'dark';
+  const toggle = byId('toggle-theme');
+  toggle.replaceChildren(svgIcon(light ? 'moon' : 'sun'));
+  const label = light ? '切换深色主题' : '切换浅色主题';
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+}
+
+function applySidebarState(collapsed) {
+  byId('workbench').classList.toggle('is-sidebar-collapsed', collapsed);
+  const toggle = byId('toggle-sidebar');
+  toggle.replaceChildren(svgIcon(collapsed ? 'expand' : 'collapse'));
+  toggle.setAttribute('aria-expanded', String(!collapsed));
+  const label = collapsed ? '展开媒体文件栏' : '收起媒体文件栏';
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+}
+
+async function copyText(text, successMessage = '已复制到剪贴板') {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = node('textarea');
+      area.value = text;
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.append(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    notify(successMessage);
+  } catch {
+    notify('复制失败，请手动复制。', 'bad');
+  }
 }
 
 async function api(path, { method = 'GET', query, body, signal } = {}) {
@@ -109,6 +252,7 @@ function showView(view) {
     refreshJobs();
   } else {
     closeStreams();
+    engine.resize();
   }
 }
 
@@ -134,6 +278,7 @@ async function browse(path = directory) {
     }
     crumbs.lastElementChild.setAttribute('aria-current', 'page');
     byId('files-list').replaceChildren(...data.entries.map(fileRow));
+    highlightSelectedFile();
     status.hidden = data.entries.length > 0;
     status.textContent = '此目录中没有可用素材。';
   } catch (error) {
@@ -141,38 +286,77 @@ async function browse(path = directory) {
   }
 }
 
+function fillRunField(fieldName, path) {
+  showView('jobs');
+  const input = runForm.elements.namedItem(fieldName);
+  input.value = path;
+  input.focus();
+}
+
 function fileRow(entry) {
   const kinds = {
-    directory: ['DIR', '目录'],
-    work_dir: ['WORK', '工作区'],
-    video: ['VID', entry.has_work_dir ? '视频 · 有缓存' : '视频'],
-    srt: ['SRT', '字幕'],
-    json: ['JSON', '术语表'],
-    ass: ['ASS', '字幕'],
+    directory: ['directory', '目录'],
+    work_dir: ['work_dir', '工作区'],
+    video: ['video', entry.has_work_dir ? '视频 · 已有缓存' : '视频'],
+    srt: ['subtitle', 'SRT 字幕'],
+    json: ['json', '术语表'],
+    ass: ['subtitle', 'ASS 字幕'],
   };
-  const [icon, description] = kinds[entry.kind];
+  const [iconName, description] = kinds[entry.kind];
   const fillField = { video: 'input_path', srt: 'from_srt', json: 'glossary_path' }[entry.kind];
   const row = node('li', undefined, 'file-row');
-  const label = node('span');
-  label.append(node('span', entry.name, 'file-name'), node('small', description, 'file-meta'));
-  const open = entry.kind === 'directory' || entry.kind === 'work_dir' ?
-    () => browse(entry.path) : () => openWorkspace(entry.path);
-  const entryLabel = ['json', 'ass'].includes(entry.kind) ? node('span', undefined, 'file-entry') :
-    button(undefined, action(open), 'file-entry');
-  entryLabel.append(node('span', icon, 'file-icon'), label);
-  row.append(entryLabel);
-  if (entry.kind === 'work_dir') row.append(button('打开', action(() => openWorkspace(entry.path)), 'fill'));
-  if (fillField) {
-    const fill = button('填入', () => {
-      showView('jobs');
-      const input = runForm.elements.namedItem(fillField);
-      input.value = entry.path;
-      input.focus();
-    }, 'fill');
-    fill.setAttribute('aria-label', '填入任务表单：' + entry.name);
-    row.append(fill);
+  row.dataset.kind = entry.kind;
+  row.dataset.path = entry.path;
+  if (entry.work_dir) row.dataset.workDir = entry.work_dir;
+
+  let mainClick;
+  if (entry.kind === 'directory') mainClick = action(() => browse(entry.path));
+  else if (entry.kind === 'json') mainClick = () => fillRunField('glossary_path', entry.path);
+  else if (entry.kind === 'ass') mainClick = null;
+  else mainClick = action(() => openWorkspace(entry.path));
+
+  const entryNode = mainClick ? button(undefined, mainClick, 'file-entry') : node('span', undefined, 'file-entry');
+  entryNode.append(svgIcon(iconName, 'file-svg'));
+  const textBox = node('span', undefined, 'file-text');
+  const nameLine = node('span', undefined, 'file-name-line');
+  const nameEl = node('span', entry.name, 'file-name');
+  nameEl.title = entry.name;
+  nameLine.append(nameEl);
+  if (entry.kind === 'video' && entry.has_work_dir) {
+    const dot = node('span', undefined, 'cache-dot');
+    dot.title = '已有 .work 缓存';
+    dot.setAttribute('aria-label', '已有缓存');
+    nameLine.append(dot);
   }
+  textBox.append(nameLine, node('small', description, 'file-meta'));
+  entryNode.append(textBox);
+  row.append(entryNode);
+
+  const actionsWrap = node('div', undefined, 'file-actions');
+  if (entry.kind === 'video' || entry.kind === 'srt' || entry.kind === 'work_dir') {
+    actionsWrap.append(iconButton('preview', '打开预览：' + entry.name, action(() => openWorkspace(entry.path)), 'file-action-btn'));
+  }
+  if (entry.kind === 'work_dir') {
+    actionsWrap.append(iconButton('browse', '浏览工作区目录：' + entry.name, action(() => browse(entry.path)), 'file-action-btn'));
+  }
+  if (fillField) {
+    actionsWrap.append(iconButton('toJob', '设为任务输入：' + entry.name, () => fillRunField(fillField, entry.path), 'file-action-btn'));
+  }
+  if (actionsWrap.childElementCount) row.append(actionsWrap);
   return row;
+}
+
+function highlightSelectedFile() {
+  const activeTarget = workspace?.target_path;
+  const activeWork = workspace?.work_dir;
+  for (const row of byId('files-list').children) {
+    const path = row.dataset.path;
+    const work = row.dataset.workDir;
+    const selected = Boolean(workspace && (
+      path === activeTarget || path === activeWork || (work && work === activeWork)
+    ));
+    row.classList.toggle('is-selected', selected);
+  }
 }
 
 let workspace = null;
@@ -187,6 +371,22 @@ const editorRows = new Map();
 let activeIndices = [];
 let onlyQc = false;
 const engine = new SubtitlePreviewEngine(byId('stage'), byId('video'), byId('subtitle-overlay'), markCurrent);
+
+function setWorkspaceLoaded(loaded) {
+  byId('workspace-empty').hidden = loaded;
+  byId('workspace-body').hidden = !loaded;
+}
+
+function syncPreviewPills() {
+  const styleVal = previewForm.elements.namedItem('style').value;
+  const formatVal = previewForm.elements.namedItem('srt_format').value;
+  for (const btn of previewForm.querySelectorAll('[data-style-value]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.styleValue === styleVal));
+  }
+  for (const btn of previewForm.querySelectorAll('[data-format-value]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.formatValue === formatVal));
+  }
+}
 
 function markCurrent(indices, now, duration) {
   byId('current-time').value = formatTimestamp(now);
@@ -222,11 +422,14 @@ function updateControls() {
   byId('refresh-workspace').disabled = busy || !workspace;
   byId('export-subtitles').disabled = busy || !ready || dirty;
   byId('open-clean').disabled = busy || !workspace?.manifest || dirty;
-  byId('burn-fields').disabled = byId('burn-submit').disabled = busy || !burnVideo();
-  byId('burn-hint').textContent = burnVideo() ? '使用此视频工作区已有的 ASS。' :
-    '此工作区没有视频，无法压制硬字幕。';
+  const canBurn = Boolean(burnVideo());
+  byId('open-burn').disabled = busy || !canBurn;
+  byId('burn-fields').disabled = byId('burn-submit').disabled = busy || !canBurn;
+  byId('burn-hint').textContent = canBurn ? '将使用当前工作区已生成的 ASS 字幕进行压制。' :
+    '此工作区没有关联视频文件，无法压制硬字幕。';
   byId('save-edits').disabled = byId('discard-edits').disabled = busy || !dirty;
   byId('dirty-count').textContent = dirtyEdits.size;
+  byId('save-bar').hidden = !dirty;
 }
 
 function setWorkspaceBusy(busy) {
@@ -245,23 +448,54 @@ async function workspaceAction(handler) {
   }
 }
 
+function outputTagLabel(path) {
+  if (path.endsWith('.zh.srt')) return '中文字幕';
+  if (path.endsWith('.bilingual.srt')) return '双语字幕';
+  if (path.endsWith('.ass')) return 'ASS';
+  if (path.endsWith('.subja.mp4')) return '硬字幕视频';
+  return '导出文件';
+}
+
 function displayWorkspace(data) {
   workspace = data;
+  setWorkspaceLoaded(true);
+  const baseName = data.target_path.split('/').filter(Boolean).pop() || data.target_path;
+  byId('preview-heading').textContent = baseName;
   byId('workspace-path').textContent = data.work_dir;
+
   byId('layers').replaceChildren(...Object.keys(stages).slice(0, 4).map(key => {
     const layer = data.layers[key];
-    const row = node('li');
-    const status = node('span', layer.complete ? '已就绪' : layer.exists ? '未完成' : '未生成');
-    if (layer.complete) status.dataset.tone = 'good';
-    if (layer.exists && !layer.complete) status.dataset.tone = 'warn';
-    row.append(node('strong', stages[key]), status);
-    return row;
+    const pill = node('li', layerShortNames[key], 'layer-pill');
+    const stateLabel = layer.complete ? '已就绪' : layer.exists ? '未完成' : '未生成';
+    if (layer.complete) pill.dataset.tone = 'good';
+    else if (layer.exists) pill.dataset.tone = 'warn';
+    pill.title = stages[key] + '：' + stateLabel;
+    return pill;
   }));
+
   const outputs = [...new Set([...data.outputs, ...extraOutputs])];
-  byId('outputs').replaceChildren(...outputs.map(path => node('li', path, 'mono')));
-  if (!outputs.length) byId('outputs').append(node('li', '暂无导出'));
+  const outputsList = byId('outputs');
+  if (!outputs.length) {
+    outputsList.replaceChildren(node('li', '暂无导出文件', 'muted'));
+  } else {
+    outputsList.replaceChildren(...outputs.map(path => {
+      const chip = node('li', undefined, 'output-chip');
+      const pathNode = node('span', path, 'output-path mono');
+      pathNode.title = path;
+      chip.append(
+        node('span', outputTagLabel(path), 'output-tag'),
+        pathNode,
+        iconButton('copy', '复制路径：' + path, () => copyText(path, '已复制导出文件路径'), 'file-action-btn'),
+      );
+      return chip;
+    }));
+  }
+
   engine.setMedia(data.media_url);
+  engine.resize();
   showCurrentCue();
+  highlightSelectedFile();
+  syncPreviewPills();
 }
 
 async function openWorkspace(path) {
@@ -275,9 +509,9 @@ async function openWorkspace(path) {
       byId('cue-search').value = '';
     }
     dirtyEdits.clear();
+    showView('workspace');
     displayWorkspace(data);
     applyPreview(null);
-    showView('workspace');
     await refreshPreview();
   });
 }
@@ -358,6 +592,17 @@ function issueBadge(issue) {
   return node('li', issue.code + (issue.range ? ' · ' + issue.range : ''));
 }
 
+function autoResize(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.max(el.scrollHeight, 26) + 'px';
+}
+
+function resizeAllCues() {
+  for (const textarea of byId('subtitle-list').querySelectorAll('textarea')) {
+    autoResize(textarea);
+  }
+}
+
 function renderEditor() {
   const search = byId('cue-search').value.trim().toLowerCase();
   const all = previewData?.units ?? [];
@@ -371,8 +616,9 @@ function renderEditor() {
   byId('editor-count').textContent = previewData ? visible.length + ' / ' + all.length : '';
   const empty = byId('editor-empty');
   empty.hidden = visible.length > 0;
-  empty.textContent = previewData ? '没有符合当前筛选条件的字幕。' : '打开含 L3 译文的工作区即可校对。';
+  empty.textContent = previewData ? '没有符合当前筛选条件的字幕。' : '打开含 L3 译文的工作区即可逐条校对。';
   updateControls();
+  requestAnimationFrame(resizeAllCues);
 }
 
 function subtitleRow(unit) {
@@ -381,20 +627,28 @@ function subtitleRow(unit) {
   row.classList.toggle('has-issues', issues.length > 0);
   row.classList.toggle('is-active', activeIndices.includes(unit.index));
   row.classList.toggle('is-dirty', dirtyEdits.has(unit.index));
+
+  const head = node('div', undefined, 'cue-head');
   const time = button(formatTimestamp(unit.start_ms) + ' → ' + formatTimestamp(unit.end_ms),
     () => engine.selectUnit(unit), 'cue-time');
-  const editor = node('textarea');
-  editor.rows = 2;
+  const meta = node('div', undefined, 'cue-head-meta');
+  meta.append(node('span', '已修改', 'dirty-pill'), node('span', '#' + (unit.index + 1), 'cue-index mono'));
+  head.append(time, meta);
+
+  const editor = node('textarea', undefined, 'cue-input');
+  editor.rows = 1;
   editor.disabled = workspaceBusy;
   editor.setAttribute('aria-label', '第 ' + (unit.index + 1) + ' 条简体中文译文');
   editor.value = dirtyEdits.get(unit.index) ?? unit.text;
   editor.addEventListener('input', () => {
+    autoResize(editor);
     if (editor.value === unit.text) dirtyEdits.delete(unit.index);
     else dirtyEdits.set(unit.index, editor.value);
     row.classList.toggle('is-dirty', dirtyEdits.has(unit.index));
     updateControls();
   });
-  row.append(time, node('p', unit.source_text, 'cue-source'), editor);
+
+  row.append(head, node('p', unit.source_text, 'cue-source'), editor);
   if (issues.length) {
     const badges = node('ul', undefined, 'list qc-issues');
     badges.append(...issues.map(issueBadge));
@@ -503,9 +757,8 @@ async function confirmCleanup() {
       } catch (error) {
         workspace = null;
         engine.setMedia(null);
-        byId('workspace-path').textContent = '请从文件列表重新选择工作区。';
-        byId('layers').replaceChildren();
-        byId('outputs').replaceChildren(node('li', '暂无导出'));
+        setWorkspaceLoaded(false);
+        highlightSelectedFile();
         showCurrentCue();
         if (!removedTarget || error.status !== 404) notify(error.message, 'bad');
       }
@@ -561,6 +814,16 @@ function credentialSummary(openai) {
     ' · OPENAI_API_KEY ' + boolLabel(openai?.OPENAI_API_KEY);
 }
 
+function doctorCard(label, ok, detail) {
+  const card = node('div', undefined, 'doctor-card');
+  const head = node('div', undefined, 'doctor-card-head');
+  const badge = node('span', ok ? '已就绪' : '待配置', 'doctor-badge');
+  badge.dataset.tone = ok ? 'good' : 'warn';
+  head.append(node('strong', label), badge);
+  card.append(head, node('p', detail, 'doctor-detail'));
+  return card;
+}
+
 function showDoctorReport(data) {
   const report = byId('doctor-report');
   report.replaceChildren();
@@ -571,23 +834,29 @@ function showDoctorReport(data) {
   for (const [key, label] of Object.entries(labels)) {
     const entry = data[key];
     if (!entry) continue;
-    let details = entry.available ? '可用' : entry.error || '不可用';
+    let details = entry.available ? '可用' : entry.error || '未检测到';
     if (key === 'ffmpeg' && entry.available) {
       details += ' · 字幕滤镜 ' + boolLabel(entry.subtitles_filter);
       if (entry.filter_error) details += ' · ' + entry.filter_error;
     }
-    report.append(node('dt', label), node('dd', details));
+    report.append(doctorCard(label, Boolean(entry.available), details));
   }
   for (const [key, label] of [['ollama', 'Ollama'], ['openai', 'OpenAI 兼容']]) {
     const entry = data[key];
     if (!entry) continue;
     const details = [entry.reachable ? '可达' : '不可达', entry.url, entry.status_code, entry.error, entry.hint];
     if (key === 'openai') details.push(credentialSummary(entry));
-    report.append(node('dt', label), node('dd', details.filter(Boolean).join(' · ')));
+    report.append(doctorCard(label, Boolean(entry.reachable), details.filter(Boolean).join(' · ')));
   }
   if (data.cjk_font?.name) {
-    report.append(node('dt', 'CJK 字体'), node('dd', data.cjk_font.name + ' · ' + data.cjk_font.scale + '×'));
+    report.append(doctorCard('CJK 字体', true, data.cjk_font.name + ' · ' + data.cjk_font.scale + '×'));
   }
+
+  const whisperMissing = !data.whisper_cli?.available || !data.whisper_model?.available || !data.vad_model?.available;
+  byId('whisper-guide').hidden = !whisperMissing;
+  const backendOk = Boolean(data.ollama?.reachable || data.openai?.reachable);
+  const coreOk = Boolean(data.ffmpeg?.available && data.ffprobe?.available);
+  byId('doctor-dot').dataset.state = coreOk && !whisperMissing && backendOk ? 'good' : 'warn';
 }
 
 async function loadDoctor() {
@@ -606,6 +875,7 @@ async function loadDoctor() {
     status.textContent = '检查完成';
   } catch (error) {
     if (doctorRequest !== request) return;
+    byId('doctor-dot').dataset.state = 'warn';
     status.textContent = error.message;
     credentials.textContent = '无法读取密钥配置状态 · ' + error.message;
   }
@@ -674,50 +944,65 @@ function syncStreams() {
 }
 
 function jobRow(job) {
-  const row = node('li', undefined, 'job-row');
+  const row = node('li', undefined, 'job-card');
   const title = node('div', undefined, 'job-title');
   const state = node('span', jobStates[job.status] ?? job.status, 'job-state');
   if (job.status === 'completed') state.dataset.tone = 'good';
   if (job.status === 'failed') state.dataset.tone = 'bad';
   title.append(node('strong', job.target), state);
   row.append(title);
+
   const meta = node('div', undefined, 'job-meta');
-  meta.append(node('span', job.kind === 'burn' ? '压制' : '翻译'));
+  meta.append(node('span', job.kind === 'burn' ? '压制' : '翻译', 'job-tag'));
   if (job.cache_hit) {
-    const hit = node('span', '缓存命中');
+    const hit = node('span', '缓存命中', 'job-tag');
     hit.dataset.tone = 'good';
     meta.append(hit);
   }
   row.append(meta);
+
   if (job.stage || job.status === 'running') {
     const section = node('div', undefined, 'job-progress');
-    const progress = node('progress');
-    const stage = (stages[job.stage] ?? job.stage) || '正在启动';
-    progress.setAttribute('aria-label', stage);
-    section.append(node('span', stage));
+    const head = node('div', undefined, 'job-progress-head');
+    const stageLabel = (stages[job.stage] ?? job.stage) || '正在启动';
+    head.append(node('span', stageLabel));
+    const track = node('div', undefined, 'progress-track');
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-label', stageLabel);
+    const fill = node('div', undefined, 'progress-fill');
     if (job.total > 0) {
-      progress.max = job.total;
-      progress.value = job.current;
-      section.append(node('span', job.current + ' / ' + job.total, 'mono'));
+      const pct = Math.min(100, Math.max(0, Math.round((job.current / job.total) * 100)));
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', String(job.total));
+      track.setAttribute('aria-valuenow', String(job.current));
+      fill.style.width = pct + '%';
+      head.append(node('span', job.current + ' / ' + job.total + ' (' + pct + '%)', 'mono'));
+    } else if (isActive(job)) {
+      fill.classList.add('is-indeterminate');
+    } else {
+      fill.style.width = '100%';
     }
-    section.append(progress);
+    track.append(fill);
+    section.append(head, track);
     row.append(section);
   }
+
   if (job.message) row.append(node('p', job.message, 'muted job-log'));
   if (job.error) {
     const error = node('p', job.error, 'job-log');
     error.dataset.tone = 'bad';
     row.append(error);
   }
-  if (job.result?.burned_video) row.append(node('p', job.result.burned_video, 'muted job-log'));
+  if (job.result?.burned_video) row.append(node('p', job.result.burned_video, 'muted job-log mono'));
+
   const buttons = node('div', undefined, 'actions');
   if (isActive(job)) {
     const pending = cancellingJobs.has(job.job_id);
-    const cancel = button(pending ? '已请求取消' : '取消任务', action(() => cancelJob(job)));
+    const cancel = button(pending ? '已请求取消' : '取消任务', action(() => cancelJob(job)), 'btn-ghost');
     cancel.disabled = pending;
     buttons.append(cancel);
   } else if (job.status === 'completed') {
-    buttons.append(button('打开工作区', action(() => openWorkspace(job.result?.work_dir || job.target))));
+    buttons.append(button('打开工作区', action(() => openWorkspace(job.result?.work_dir || job.target)), 'pill-btn'));
   }
   if (buttons.childElementCount) row.append(buttons);
   return row;
@@ -756,10 +1041,14 @@ function updateJobCount() {
   const list = [...jobs.values()];
   const running = list.filter(job => job.status === 'running').length;
   const queued = list.filter(job => job.status === 'queued').length;
+  const activeTotal = running + queued;
   const badge = byId('job-count');
-  badge.textContent = '运行 ' + running + ' · 排队 ' + queued;
+  badge.textContent = String(activeTotal);
+  badge.hidden = activeTotal === 0;
+  badge.classList.toggle('is-running', running > 0);
+  badge.title = '运行 ' + running + ' · 排队 ' + queued;
   const status = byId('queue-status');
-  status.textContent = '队列为空。';
+  status.textContent = '队列为空，可从左侧创建新任务。';
   status.hidden = list.length > 0;
 }
 
@@ -838,7 +1127,10 @@ async function submitBurn() {
   const video = burnVideo();
   if (!video) return;
   const body = { video_path: video, ...values(burnForm, ['crf', 'preset', 'out_path']) };
-  await workspaceAction(() => submitJob('burn', body));
+  await workspaceAction(async () => {
+    await submitJob('burn', body);
+    byId('burn-dialog').close();
+  });
 }
 
 function startQueue() {
@@ -848,15 +1140,63 @@ function startQueue() {
   jobPoll = setInterval(refreshJobs, 4000);
 }
 
+// Theme & sidebar preferences
+let currentTheme = readPref(THEME_KEY) === 'light' ? 'light' : 'dark';
+applyTheme(currentTheme);
+byId('toggle-theme').addEventListener('click', () => {
+  currentTheme = currentTheme === 'light' ? 'dark' : 'light';
+  writePref(THEME_KEY, currentTheme);
+  applyTheme(currentTheme);
+});
+
+let sidebarCollapsed = readPref(SIDEBAR_KEY) === '1';
+applySidebarState(sidebarCollapsed);
+byId('toggle-sidebar').addEventListener('click', () => {
+  sidebarCollapsed = !sidebarCollapsed;
+  writePref(SIDEBAR_KEY, sidebarCollapsed ? '1' : '0');
+  applySidebarState(sidebarCollapsed);
+  requestAnimationFrame(() => engine.resize());
+});
+
+// Topbar & navigation
 byId('show-workspace').addEventListener('click', () => showView('workspace'));
 byId('show-jobs').addEventListener('click', () => showView('jobs'));
+byId('empty-new-job').addEventListener('click', () => showView('jobs'));
 byId('refresh-files').addEventListener('click', () => browse());
 byId('refresh-workspace').addEventListener('click', action(() => openWorkspace(workspace.target_path)));
+
+// Typesetting controls & segmented pills
 previewForm.addEventListener('submit', event => event.preventDefault());
 previewForm.addEventListener('input', () => {
   stopPreview();
   previewTimer = setTimeout(refreshPreview, 250);
 });
+for (const btn of previewForm.querySelectorAll('[data-style-value]')) {
+  btn.addEventListener('click', () => {
+    if (byId('preview-fields').disabled) return;
+    previewForm.elements.namedItem('style').value = btn.dataset.styleValue;
+    syncPreviewPills();
+    stopPreview();
+    refreshPreview();
+  });
+}
+for (const btn of previewForm.querySelectorAll('[data-format-value]')) {
+  btn.addEventListener('click', () => {
+    if (byId('preview-fields').disabled) return;
+    previewForm.elements.namedItem('srt_format').value = btn.dataset.formatValue;
+    syncPreviewPills();
+    stopPreview();
+    refreshPreview();
+  });
+}
+byId('toggle-advanced-style').addEventListener('click', () => {
+  const drawer = byId('advanced-style-drawer');
+  const nextHidden = !drawer.hidden;
+  drawer.hidden = nextHidden;
+  byId('toggle-advanced-style').setAttribute('aria-expanded', String(!nextHidden));
+});
+
+// Studio editor & QC filters
 byId('cue-search').addEventListener('input', renderEditor);
 for (const [id, qc] of [['filter-all', false], ['filter-qc', true]]) {
   byId(id).addEventListener('click', () => {
@@ -871,7 +1211,11 @@ byId('discard-edits').addEventListener('click', () => {
   dirtyEdits.clear();
   renderEditor();
 });
+
+// Actions & dialogs
 byId('export-subtitles').addEventListener('click', action(exportSubtitles));
+byId('open-burn').addEventListener('click', () => byId('burn-dialog').showModal());
+byId('cancel-burn').addEventListener('click', () => byId('burn-dialog').close());
 byId('open-clean').addEventListener('click', () => {
   resetClean();
   byId('clean-target').textContent = workspace.work_dir;
@@ -892,6 +1236,11 @@ byId('open-doctor').addEventListener('click', () => {
   loadDoctor();
 });
 byId('refresh-doctor').addEventListener('click', loadDoctor);
+byId('copy-whisper-cmd').addEventListener('click', () => {
+  copyText(byId('whisper-env-cmd').textContent, '已复制环境变量配置模板');
+});
+
+// Jobs & backend controls
 byId('refresh-models').addEventListener('click', loadModels);
 byId('refresh-jobs').addEventListener('click', refreshJobs);
 runForm.elements.namedItem('backend').addEventListener('change', switchBackend);
@@ -911,6 +1260,34 @@ runForm.noValidate = true;
 burnForm.noValidate = true;
 runForm.addEventListener('submit', action(submitRun));
 burnForm.addEventListener('submit', action(submitBurn));
+
+// Keyboard shortcuts (Ctrl/Cmd+S save edits, Space play/pause video)
+window.addEventListener('keydown', event => {
+  if (document.querySelector('dialog[open]')) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    if (currentView !== 'workspace') return;
+    event.preventDefault();
+    if (dirtyEdits.size > 0 && !workspaceBusy) action(saveEdits)();
+    else if (workspace) notify('当前没有未保存的修改。');
+    return;
+  }
+  if (event.code === 'Space' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat) {
+    if (currentView !== 'workspace' || !workspace?.media_url) return;
+    const active = document.activeElement;
+    if (active && (
+      ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY', 'VIDEO'].includes(active.tagName) ||
+      active.isContentEditable
+    )) return;
+    event.preventDefault();
+    const video = byId('video');
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (currentView === 'workspace' && previewData) resizeAllCues();
+});
 
 window.addEventListener('pagehide', () => {
   pageActive = false;
@@ -937,5 +1314,7 @@ void (async () => {
 })();
 browse();
 loadModels();
+loadDoctor();
 startQueue();
+syncPreviewPills();
 updateControls();

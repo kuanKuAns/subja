@@ -3,252 +3,374 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>subja · 字幕工作台</title>
+  <meta id="color-scheme-meta" name="color-scheme" content="dark">
+  <title>subja · 字幕工作室</title>
   <link rel="stylesheet" href="/static/styles.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">CC</span>
+      <svg id="brand-icon" class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="4.5" width="19" height="15" rx="3.5"></rect>
+        <path d="M6.5 14h4.5M13.5 14h4M6.5 10.5h7"></path>
+      </svg>
       <h1>subja</h1>
-      <span id="version" class="muted mono"></span>
+      <span id="root-name" class="pill-chip root-chip" data-online="false">连接中</span>
+      <span id="version" class="version-tag mono"></span>
     </div>
+
     <nav class="view-switch" aria-label="工作台视图">
-      <button type="button" id="show-workspace" aria-pressed="true" aria-controls="workspace-view">工作区预览与校对</button>
-      <button type="button" id="show-jobs" aria-pressed="false" aria-controls="jobs-view">新建任务与队列 <span id="job-count" class="count">运行 0 · 排队 0</span></button>
+      <button type="button" id="show-workspace" class="seg-btn" aria-pressed="true" aria-controls="workspace-view">工作台</button>
+      <button type="button" id="show-jobs" class="seg-btn" aria-pressed="false" aria-controls="jobs-view">
+        <span>翻译任务</span>
+        <span id="job-count" class="job-pill-dot" hidden>0</span>
+      </button>
     </nav>
+
     <div class="top-status">
-      <span id="root-name" class="root-name" data-online="false">连接中</span>
-      <button type="button" id="open-doctor">环境体检</button>
+      <button type="button" id="open-doctor" class="pill-btn doctor-pill">
+        <span id="doctor-dot" class="status-dot" data-state="checking" aria-hidden="true"></span>
+        <span>环境体检</span>
+      </button>
+      <button type="button" id="toggle-theme" class="icon-btn" aria-label="切换浅色主题" title="切换浅色主题">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <div class="workbench">
-    <aside class="files panel" aria-labelledby="files-heading">
+  <div id="workbench" class="workbench">
+    <aside id="sources-panel" class="panel files" aria-labelledby="files-heading">
       <header class="panel-heading">
-        <h2 id="files-heading">本地文件</h2>
-        <button type="button" id="refresh-files">刷新</button>
+        <h2 id="files-heading" class="panel-title">媒体文件</h2>
+        <div class="panel-tools">
+          <button type="button" id="refresh-files" class="icon-btn" aria-label="刷新目录" title="刷新目录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 0 0-14.5-4.5L3 9"></path>
+              <path d="M3 4v5h5"></path>
+              <path d="M4 13a8 8 0 0 0 14.5 4.5L21 15"></path>
+              <path d="M21 20v-5h-5"></path>
+            </svg>
+          </button>
+          <button type="button" id="toggle-sidebar" class="icon-btn" aria-label="收起媒体文件栏" aria-expanded="true" aria-controls="sources-body" title="收起文件栏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3"></rect>
+              <path d="M9 4v16M15.5 9.5L13 12l2.5 2.5"></path>
+            </svg>
+          </button>
+        </div>
       </header>
-      <nav id="breadcrumbs" class="breadcrumbs" aria-label="当前目录"></nav>
-      <p id="files-status" class="section-note" role="status">正在读取目录…</p>
-      <ul id="files-list" class="list file-list"></ul>
+      <div id="sources-body" class="sources-body">
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="当前目录"></nav>
+        <p id="files-status" class="section-note" role="status">正在读取目录…</p>
+        <ul id="files-list" class="list file-list"></ul>
+      </div>
     </aside>
 
-    <main>
-      <section id="workspace-view" class="view" aria-labelledby="workspace-heading">
-        <header class="view-heading">
-          <div>
-            <h2 id="workspace-heading">工作区预览与校对</h2>
-            <p id="workspace-path" class="muted">从左侧选择视频、SRT 或 .work 工作区</p>
-          </div>
-          <button type="button" id="refresh-workspace" disabled>刷新工作区</button>
-        </header>
-        <div class="workspace-columns">
-          <section class="preview-column" aria-labelledby="preview-heading">
-            <div class="panel preview-panel">
-              <header class="panel-heading">
-                <h3 id="preview-heading">字幕预览</h3>
-                <output id="preview-format" class="muted mono"></output>
-              </header>
-              <div id="stage" class="stage">
-                <video id="video" controls playsinline preload="metadata" hidden></video>
-                <div id="subtitle-overlay" class="subtitle-overlay" aria-hidden="true"></div>
-              </div>
-              <div class="timeline">
-                <output id="current-time" class="mono">00:00:00.000</output>
-                <progress id="playback-progress" value="0" max="1" aria-label="播放进度"></progress>
-                <output id="current-cue" class="muted">尚未选择工作区</output>
-              </div>
+    <main class="main-area">
+      <section id="workspace-view" class="view workspace-grid" aria-label="工作区预览与校对">
+        <section class="panel stage-panel" aria-labelledby="preview-heading">
+          <div id="workspace-empty" class="empty-stage">
+            <div class="empty-badge" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+                <path d="M10 9.5l5 2.5-5 2.5z"></path>
+              </svg>
             </div>
+            <h2 class="empty-title">开始字幕工作流</h2>
+            <p class="muted empty-desc">选择本地视频、已有字幕或缓存目录，实时核对中文字幕排版与时间轴。</p>
+            <ol class="onboard-steps">
+              <li>
+                <span class="step-num">1</span>
+                <div>
+                  <strong>选择媒体或缓存</strong>
+                  <span>从左侧媒体文件栏打开视频、<code>.srt</code> 或 <code>.work</code> 工作区</span>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">2</span>
+                <div>
+                  <strong>生成中文字幕</strong>
+                  <span>在翻译任务中完成语音识别、切轴与简体中文翻译</span>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">3</span>
+                <div>
+                  <strong>实时预览与导出</strong>
+                  <span>切换双预设排版并校对译文，一键导出字幕或压制硬字幕</span>
+                </div>
+              </li>
+            </ol>
+            <button type="button" id="empty-new-job" class="btn-primary">新建翻译任务</button>
+          </div>
 
-            <section class="panel" aria-labelledby="style-heading">
-              <header class="panel-heading">
-                <h3 id="style-heading">排版设置</h3>
-                <span id="preview-status" class="muted" role="status"></span>
-              </header>
-              <form id="preview-options" class="form-body">
-                <fieldset class="form-grid three" id="preview-fields" disabled>
-                  <label>字幕样式
-                    <select name="style"><option value="default">default</option><option value="cc_box">cc_box</option></select>
-                  </label>
-                  <label>SRT 格式
-                    <select name="srt_format"><option value="both">both · 中译 / 双语</option><option value="zh">zh · 中译</option><option value="bilingual">bilingual · 双语</option></select>
-                  </label>
-                  <label>单条最大字数
-                    <input name="max_cue_chars" type="number" min="1" step="1" placeholder="自动">
-                  </label>
-                  <label>底部边距（px）
-                    <input name="margin_v" type="number" min="0" max="300" step="1" placeholder="自动">
-                  </label>
-                  <label>字体
-                    <input name="font" type="text" placeholder="自动检测">
-                  </label>
-                  <label>分辨率
-                    <input name="resolution" type="text" pattern="[0-9]{2,4} *[xX] *[0-9]{2,4}" placeholder="例如 1920x1080">
-                  </label>
-                </fieldset>
-              </form>
-            </section>
-
-            <section class="panel" aria-labelledby="quality-heading">
-              <header class="panel-heading"><h3 id="quality-heading">排版质量</h3></header>
-              <dl class="metrics">
-                <div><dt>字幕条数</dt><dd id="cue-count">—</dd></div>
-                <div><dt>单行最多字数</dt><dd id="max-line-chars" title="合格值 ≤ 20">—</dd></div>
-                <div><dt>双行占比</dt><dd id="two-line-ratio">—</dd></div>
-                <div><dt>三行及以上</dt><dd id="three-line-count" title="合格值为 0">—</dd></div>
-              </dl>
-            </section>
-
-            <section class="panel" aria-labelledby="cache-heading">
-              <header class="panel-heading"><h3 id="cache-heading">缓存与导出</h3></header>
-              <ul id="layers" class="list layers" aria-label="L1–L4 缓存状态"></ul>
-              <div class="outputs">
-                <h4>已有导出</h4>
-                <ul id="outputs" class="list output-list"><li class="muted">暂无导出</li></ul>
+          <div id="workspace-body" class="stage-body" hidden>
+            <header class="stage-header">
+              <div class="stage-title-group">
+                <h2 id="preview-heading" class="stage-title">工作区</h2>
+                <p id="workspace-path" class="stage-subtitle mono"></p>
               </div>
-              <div class="actions cache-actions">
-                <button id="export-subtitles" type="button" class="primary" disabled>导出字幕（零模型）</button>
-                <button id="open-clean" type="button" disabled>清理缓存</button>
+              <div class="stage-header-meta">
+                <ul id="layers" class="list layer-pills" aria-label="L1–L4 缓存状态"></ul>
+                <button type="button" id="refresh-workspace" class="icon-btn" aria-label="刷新工作区" title="刷新工作区" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 11a8 8 0 0 0-14.5-4.5L3 9"></path>
+                    <path d="M3 4v5h5"></path>
+                    <path d="M4 13a8 8 0 0 0 14.5 4.5L21 15"></path>
+                    <path d="M21 20v-5h-5"></path>
+                  </svg>
+                </button>
               </div>
-              <details class="burn-options">
-                <summary>压制硬字幕</summary>
-                <form id="burn-form" class="form-body">
-                  <fieldset id="burn-fields" class="form-grid three" disabled>
-                    <label>CRF <input name="crf" type="number" min="0" max="51" step="1" value="23"></label>
-                    <label>编码预设 <input name="preset" type="text" value="veryfast"></label>
-                    <label>输出路径 <input name="out_path" type="text" placeholder="相对于根目录"></label>
-                  </fieldset>
-                  <div class="actions">
-                    <button id="burn-submit" type="submit" disabled>加入压制队列</button>
-                    <p id="burn-hint" class="muted">打开有视频的工作区后可压制。</p>
-                  </div>
-                </form>
-              </details>
-            </section>
-          </section>
-
-          <section class="panel editor" aria-labelledby="editor-heading">
-            <header class="panel-heading">
-              <h3 id="editor-heading">字幕校对</h3>
-              <span id="editor-count" class="muted mono"></span>
             </header>
-            <div class="editor-controls">
-              <label>搜索字幕
-                <input id="cue-search" type="search" placeholder="搜索原文或译文">
-              </label>
-              <div class="actions editor-filters" role="group" aria-label="筛选校对列表">
-                <button type="button" id="filter-all" aria-pressed="true">全部</button>
-                <button type="button" id="filter-qc" aria-pressed="false">仅看 QC 告警 <span id="qc-count" class="count">0</span></button>
-              </div>
-              <ul id="global-qc" class="list qc-issues" hidden></ul>
-            </div>
-            <p id="editor-empty" class="section-note">打开含 L3 译文的工作区即可校对。</p>
-            <ol id="subtitle-list" class="list subtitle-list" aria-label="字幕条目"></ol>
-            <footer class="editor-actions actions">
-              <button id="save-edits" type="button" class="primary" disabled>保存修改 <span id="dirty-count" class="count">0</span></button>
-              <button id="discard-edits" type="button" disabled>撤销未保存修改</button>
-            </footer>
-          </section>
-        </div>
-      </section>
 
-      <section id="jobs-view" class="view" aria-labelledby="jobs-heading" hidden>
-        <header class="view-heading">
-          <div>
-            <h2 id="jobs-heading">新建任务与队列</h2>
-            <p class="muted">从本地视频或 SRT 生成简体中文字幕</p>
-          </div>
-        </header>
-        <div class="job-columns">
-          <section class="panel" aria-labelledby="run-heading">
-            <header class="panel-heading"><h3 id="run-heading">新建翻译任务</h3></header>
-            <form id="run-form">
-              <div class="form-body">
-                <fieldset class="form-grid">
-                  <legend>素材与切轴</legend>
-                  <label>视频路径 <input name="input_path" type="text" placeholder="从文件列表选择视频"></label>
-                  <label>导入 SRT <input name="from_srt" type="text" placeholder="可直接翻译已有 SRT"></label>
-                  <label>源语言
-                    <select name="language"><option value="ja">日语</option><option value="en">英语</option></select>
-                  </label>
-                  <label>切轴模式
-                    <select name="mode"><option value="tight">tight · 紧凑</option><option value="sentence">sentence · 整句</option></select>
-                  </label>
-                </fieldset>
-                <fieldset class="form-grid">
-                  <legend>翻译后端</legend>
-                  <label>后端
-                    <select name="backend"><option value="ollama">Ollama</option><option value="openai">OpenAI 兼容</option></select>
-                  </label>
-                  <label>模型标签
-                    <input name="model" type="text" placeholder="留空使用环境配置">
-                  </label>
-                  <div id="ollama-settings" class="span-all backend-block">
-                    <div class="form-grid">
-                      <label>已安装的模型 <select id="ollama-models"><option value="">选择已安装模型</option></select></label>
-                      <label>Ollama 地址 <input name="ollama_url" type="text" placeholder="使用环境配置"></label>
-                    </div>
-                    <div class="actions">
-                      <button type="button" id="refresh-models">刷新模型</button>
-                      <p id="models-status" class="muted" role="status">推荐 qwen4:35b-a3b</p>
-                    </div>
-                    <label class="check"><input name="unload_after" type="checkbox">任务结束后卸载模型</label>
-                  </div>
-                  <div id="openai-settings" class="span-all backend-block" hidden>
-                    <div class="form-grid">
-                      <label>OpenAI 兼容地址 <input name="openai_base_url" type="text" placeholder="使用环境配置"></label>
-                      <label>推理强度
-                        <select name="reasoning_effort"><option value="">默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select>
+            <div class="stage-scroll">
+              <div class="stage-frame">
+                <div id="stage" class="stage">
+                  <video id="video" controls playsinline preload="metadata" hidden></video>
+                  <div id="subtitle-overlay" class="subtitle-overlay" aria-hidden="true"></div>
+                </div>
+                <div class="timeline">
+                  <output id="current-time" class="mono">00:00:00.000</output>
+                  <progress id="playback-progress" value="0" max="1" aria-label="播放进度"></progress>
+                  <output id="current-cue" class="muted"></output>
+                  <output id="preview-format" class="muted mono"></output>
+                </div>
+              </div>
+
+              <form id="preview-options" class="style-bar">
+                <fieldset id="preview-fields" disabled>
+                  <div class="style-bar-main">
+                    <div class="style-controls-group">
+                      <div class="seg-group" role="group" aria-label="字幕预设">
+                        <button type="button" class="seg-btn" data-style-value="default" aria-pressed="true">default</button>
+                        <button type="button" class="seg-btn" data-style-value="cc_box" aria-pressed="false">cc_box</button>
+                      </div>
+                      <div class="seg-group" role="group" aria-label="SRT 格式">
+                        <button type="button" class="seg-btn" data-format-value="both" aria-pressed="true">both</button>
+                        <button type="button" class="seg-btn" data-format-value="zh" aria-pressed="false">zh</button>
+                        <button type="button" class="seg-btn" data-format-value="bilingual" aria-pressed="false">bilingual</button>
+                      </div>
+                      <label hidden>字幕样式
+                        <select name="style"><option value="default">default</option><option value="cc_box">cc_box</option></select>
+                      </label>
+                      <label hidden>SRT 格式
+                        <select name="srt_format"><option value="both">both</option><option value="zh">zh</option><option value="bilingual">bilingual</option></select>
                       </label>
                     </div>
-                    <p class="muted">密钥由环境变量 <code>SUBJA_OPENAI_API_KEY</code> / <code>OPENAI_API_KEY</code> 读取。</p>
-                    <p id="credential-status" class="muted" role="status">等待环境体检</p>
+                    <div class="style-bar-right">
+                      <span id="preview-status" class="status-note" role="status"></span>
+                      <button type="button" id="toggle-advanced-style" class="pill-btn ghost-pill" aria-expanded="false" aria-controls="advanced-style-drawer">
+                        <span>高级排版参数</span>
+                        <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M6 9l6 6 6-6"></path>
+                        </svg>
+                      </button>
+                    </div>
                   </div>
-                  <label>批大小 <input name="batch_size" type="number" min="1" max="50" step="1" placeholder="自动"></label>
-                  <label>JSON 术语表 <input name="glossary_path" type="text" placeholder="从文件列表选择 .json"></label>
+                  <div id="advanced-style-drawer" class="advanced-drawer" hidden>
+                    <div class="form-grid four">
+                      <label>单条最大字数
+                        <input name="max_cue_chars" type="number" min="1" step="1" placeholder="自动">
+                      </label>
+                      <label>底部边距（px）
+                        <input name="margin_v" type="number" min="0" max="300" step="1" placeholder="自动">
+                      </label>
+                      <label>字体
+                        <input name="font" type="text" placeholder="自动检测">
+                      </label>
+                      <label>分辨率
+                        <input name="resolution" type="text" pattern="[0-9]{2,4} *[xX] *[0-9]{2,4}" placeholder="例如 1920x1080">
+                      </label>
+                    </div>
+                  </div>
                 </fieldset>
+              </form>
+
+              <dl class="metrics-strip" aria-label="排版质量指标">
+                <div class="metric-card">
+                  <dt>条数</dt>
+                  <dd id="cue-count" class="mono">—</dd>
+                </div>
+                <div class="metric-card">
+                  <dt>单行最大字数</dt>
+                  <dd id="max-line-chars" class="mono" title="合格值 ≤ 20">—</dd>
+                </div>
+                <div class="metric-card">
+                  <dt>双行占比</dt>
+                  <dd id="two-line-ratio" class="mono">—</dd>
+                </div>
+                <div class="metric-card">
+                  <dt>三行数</dt>
+                  <dd id="three-line-count" class="mono" title="合格值为 0">—</dd>
+                </div>
+              </dl>
+
+              <section class="outputs-section" aria-label="导出文件">
+                <h3 class="mini-heading">已导出文件</h3>
+                <ul id="outputs" class="list output-list"><li class="muted">暂无导出</li></ul>
+              </section>
+            </div>
+
+            <footer class="stage-actions">
+              <div class="actions">
+                <button id="export-subtitles" type="button" class="btn-primary" disabled>导出字幕</button>
+                <button id="open-burn" type="button" class="btn-secondary" disabled>压制硬字幕</button>
               </div>
-              <details class="run-options">
-                <summary>识别与缓存选项</summary>
-                <div class="form-body">
-                  <fieldset class="form-grid" aria-label="识别与缓存选项">
-                    <label>识别提示词 <input name="asr_prompt" type="text" placeholder="可选"></label>
-                    <label>识别线程数 <input name="threads" type="number" min="1" step="1" value="4"></label>
-                    <label class="check"><input name="force_asr" type="checkbox">强制重新识别</label>
-                    <label class="check"><input name="force_translate" type="checkbox">强制重新翻译</label>
-                  </fieldset>
-                </div>
-              </details>
-              <details class="run-options">
-                <summary>字幕与导出选项</summary>
-                <div class="form-body">
-                  <fieldset class="form-grid" aria-label="字幕与导出选项">
-                    <label>SRT 格式
-                      <select name="srt_format"><option value="both">both · 中译 / 双语</option><option value="zh">zh · 中译</option><option value="bilingual">bilingual · 双语</option></select>
+              <button id="open-clean" type="button" class="btn-ghost danger-ghost" disabled>清理缓存</button>
+            </footer>
+          </div>
+        </section>
+
+        <section class="panel editor-panel" aria-labelledby="editor-heading">
+          <header class="panel-heading">
+            <h2 id="editor-heading" class="panel-title">字幕校对</h2>
+            <span id="editor-count" class="count-pill mono"></span>
+          </header>
+
+          <div class="editor-controls">
+            <label class="search-pill" aria-label="搜索字幕">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7"></circle>
+                <path d="M20 20l-3.5-3.5"></path>
+              </svg>
+              <input id="cue-search" type="search" placeholder="搜索原文或译文…">
+            </label>
+            <div class="seg-group editor-filters" role="group" aria-label="筛选校对列表">
+              <button type="button" id="filter-all" class="seg-btn" aria-pressed="true">全部</button>
+              <button type="button" id="filter-qc" class="seg-btn" aria-pressed="false">
+                <span>仅看 QC 告警</span>
+                <span id="qc-count" class="mini-badge">0</span>
+              </button>
+            </div>
+            <ul id="global-qc" class="list qc-issues" hidden></ul>
+          </div>
+
+          <p id="editor-empty" class="editor-empty">打开含 L3 译文的工作区即可逐条校对。</p>
+          <ol id="subtitle-list" class="list subtitle-list" aria-label="字幕条目"></ol>
+
+          <footer id="save-bar" class="save-bar" hidden>
+            <span id="dirty-summary" class="dirty-summary">已修改 <strong id="dirty-count">0</strong> 处</span>
+            <div class="actions">
+              <button id="discard-edits" type="button" class="btn-ghost" disabled>撤销</button>
+              <button id="save-edits" type="button" class="btn-primary" disabled>保存修改 <kbd>Ctrl+S</kbd></button>
+            </div>
+          </footer>
+        </section>
+      </section>
+
+      <section id="jobs-view" class="view jobs-view" aria-labelledby="run-heading" hidden>
+        <div class="job-columns">
+          <section class="panel job-form-panel" aria-labelledby="run-heading">
+            <header class="panel-heading">
+              <div>
+                <h2 id="run-heading" class="panel-title">新建翻译任务</h2>
+                <p class="panel-subtitle">从本地视频或 SRT 生成简体中文字幕</p>
+              </div>
+            </header>
+            <form id="run-form" class="job-form">
+              <div class="form-scroll">
+                <fieldset class="form-section">
+                  <legend>素材与切轴</legend>
+                  <div class="form-grid">
+                    <label>视频路径 <input name="input_path" type="text" placeholder="从左侧文件栏选择视频"></label>
+                    <label>导入 SRT <input name="from_srt" type="text" placeholder="可直接翻译已有 SRT"></label>
+                    <label>源语言
+                      <select name="language"><option value="ja">日语</option><option value="en">英语</option></select>
                     </label>
-                    <label>字幕样式
-                      <select name="style"><option value="default">default</option><option value="cc_box">cc_box</option></select>
+                    <label>切轴模式
+                      <select name="mode"><option value="tight">tight · 紧凑</option><option value="sentence">sentence · 整句</option></select>
                     </label>
-                    <label>底部边距（px） <input name="margin_v" type="number" min="0" max="300" step="1" placeholder="自动"></label>
-                    <label>字体 <input name="font" type="text" placeholder="自动检测"></label>
-                    <label>单条最大字数 <input name="max_cue_chars" type="number" min="1" step="1" placeholder="自动"></label>
-                    <label>分辨率 <input name="resolution" type="text" pattern="[0-9]{2,4} *[xX] *[0-9]{2,4}" placeholder="例如 1920x1080"></label>
-                    <label>输出目录 <input name="out_dir" type="text" placeholder="默认与素材同目录"></label>
-                    <label class="check"><input name="burn" type="checkbox">导出后压制硬字幕</label>
-                  </fieldset>
-                </div>
-              </details>
-              <footer class="form-footer"><button id="run-submit" class="primary" type="submit">加入翻译队列</button></footer>
+                  </div>
+                </fieldset>
+
+                <fieldset class="form-section">
+                  <legend>翻译后端</legend>
+                  <div class="form-grid">
+                    <label>后端
+                      <select name="backend"><option value="ollama">Ollama</option><option value="openai">OpenAI 兼容</option></select>
+                    </label>
+                    <label>模型标签
+                      <input name="model" type="text" placeholder="留空使用环境配置">
+                    </label>
+                    <div id="ollama-settings" class="span-all backend-block">
+                      <div class="form-grid">
+                        <label>已安装的模型 <select id="ollama-models"><option value="">选择已安装模型</option></select></label>
+                        <label>Ollama 地址 <input name="ollama_url" type="text" placeholder="使用环境配置"></label>
+                      </div>
+                      <div class="actions">
+                        <button type="button" id="refresh-models" class="pill-btn ghost-pill">刷新模型</button>
+                        <p id="models-status" class="muted" role="status">推荐 qwen4:35b-a3b</p>
+                      </div>
+                      <label class="check"><input name="unload_after" type="checkbox">任务结束后卸载模型</label>
+                    </div>
+                    <div id="openai-settings" class="span-all backend-block" hidden>
+                      <div class="form-grid">
+                        <label>OpenAI 兼容地址 <input name="openai_base_url" type="text" placeholder="使用环境配置"></label>
+                        <label>推理强度
+                          <select name="reasoning_effort"><option value="">默认</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select>
+                        </label>
+                      </div>
+                      <p class="muted">密钥由环境变量 <code>SUBJA_OPENAI_API_KEY</code> / <code>OPENAI_API_KEY</code> 读取。</p>
+                      <p id="credential-status" class="muted" role="status">等待环境体检</p>
+                    </div>
+                    <label>批大小 <input name="batch_size" type="number" min="1" max="50" step="1" placeholder="自动"></label>
+                    <label>JSON 术语表 <input name="glossary_path" type="text" placeholder="从左侧文件栏选择 .json"></label>
+                  </div>
+                </fieldset>
+
+                <details class="accordion">
+                  <summary>识别与缓存选项</summary>
+                  <div class="accordion-body">
+                    <fieldset class="form-grid" aria-label="识别与缓存选项">
+                      <label>识别提示词 <input name="asr_prompt" type="text" placeholder="可选"></label>
+                      <label>识别线程数 <input name="threads" type="number" min="1" step="1" value="4"></label>
+                      <label class="check"><input name="force_asr" type="checkbox">强制重新识别</label>
+                      <label class="check"><input name="force_translate" type="checkbox">强制重新翻译</label>
+                    </fieldset>
+                  </div>
+                </details>
+
+                <details class="accordion">
+                  <summary>字幕与导出选项</summary>
+                  <div class="accordion-body">
+                    <fieldset class="form-grid" aria-label="字幕与导出选项">
+                      <label>SRT 格式
+                        <select name="srt_format"><option value="both">both · 中译 / 双语</option><option value="zh">zh · 中译</option><option value="bilingual">bilingual · 双语</option></select>
+                      </label>
+                      <label>字幕样式
+                        <select name="style"><option value="default">default</option><option value="cc_box">cc_box</option></select>
+                      </label>
+                      <label>底部边距（px） <input name="margin_v" type="number" min="0" max="300" step="1" placeholder="自动"></label>
+                      <label>字体 <input name="font" type="text" placeholder="自动检测"></label>
+                      <label>单条最大字数 <input name="max_cue_chars" type="number" min="1" step="1" placeholder="自动"></label>
+                      <label>分辨率 <input name="resolution" type="text" pattern="[0-9]{2,4} *[xX] *[0-9]{2,4}" placeholder="例如 1920x1080"></label>
+                      <label>输出目录 <input name="out_dir" type="text" placeholder="默认与素材同目录"></label>
+                      <label class="check"><input name="burn" type="checkbox">导出后压制硬字幕</label>
+                    </fieldset>
+                  </div>
+                </details>
+              </div>
+              <footer class="form-footer">
+                <button id="run-submit" class="btn-primary" type="submit">加入翻译队列</button>
+              </footer>
             </form>
           </section>
 
-          <section class="panel queue" aria-labelledby="queue-heading">
+          <section class="panel queue-panel" aria-labelledby="queue-heading">
             <header class="panel-heading">
-              <h3 id="queue-heading">串行任务队列</h3>
-              <button type="button" id="refresh-jobs">刷新</button>
+              <h2 id="queue-heading" class="panel-title">任务队列</h2>
+              <button type="button" id="refresh-jobs" class="icon-btn" aria-label="刷新队列" title="刷新队列">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 11a8 8 0 0 0-14.5-4.5L3 9"></path>
+                  <path d="M3 4v5h5"></path>
+                  <path d="M4 13a8 8 0 0 0 14.5 4.5L21 15"></path>
+                  <path d="M21 20v-5h-5"></path>
+                </svg>
+              </button>
             </header>
             <p id="queue-status" class="section-note" role="status">正在读取队列…</p>
             <ul id="jobs-list" class="list jobs-list"></ul>
@@ -258,37 +380,98 @@
     </main>
   </div>
 
-  <dialog id="doctor-dialog" class="drawer" aria-labelledby="doctor-heading">
-    <header class="panel-heading">
-      <h2 id="doctor-heading">环境体检</h2>
-      <form method="dialog"><button type="submit">关闭</button></form>
+  <dialog id="doctor-dialog" class="modal-dialog doctor-dialog" aria-labelledby="doctor-heading">
+    <header class="dialog-header">
+      <h2 id="doctor-heading" class="panel-title">环境体检</h2>
+      <div class="panel-tools">
+        <button id="refresh-doctor" type="button" class="pill-btn ghost-pill">重新检查</button>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="关闭">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18M6 6l12 12"></path>
+            </svg>
+          </button>
+        </form>
+      </div>
     </header>
-    <p id="doctor-status" class="section-note" role="status"></p>
-    <dl id="doctor-report" class="doctor-report"></dl>
-    <footer class="form-footer"><button id="refresh-doctor" type="button">重新检查</button></footer>
+    <div class="dialog-body">
+      <p id="doctor-status" class="dialog-status" role="status"></p>
+      <div id="doctor-report" class="doctor-grid"></div>
+      <section id="whisper-guide" class="setup-guide" hidden>
+        <div class="setup-guide-head">
+          <h3>Whisper 本地语音识别配置提示</h3>
+          <button type="button" id="copy-whisper-cmd" class="pill-btn ghost-pill">复制命令</button>
+        </div>
+        <ul class="setup-tips">
+          <li>若仅导入已有 <code>.srt</code> 字幕进行翻译，无需配置 Whisper，可直接在「翻译任务」填入路径。</li>
+          <li>如需识别本地视频语音，请将 <code>whisper-cli</code> 加入系统 <code>PATH</code>，并把 <code>ggml-large-v3-turbo.bin</code> 与 <code>ggml-silero-v6.2.0.bin</code> 放入默认 <code>models/</code> 目录，或配置下方环境变量：</li>
+        </ul>
+        <pre id="whisper-env-cmd" class="cmd-block mono">export SUBJA_WHISPER_BIN="&lt;path-to-whisper-cli&gt;"
+export SUBJA_WHISPER_MODEL="&lt;path-to-models&gt;/ggml-large-v3-turbo.bin"
+export SUBJA_VAD_MODEL="&lt;path-to-models&gt;/ggml-silero-v6.2.0.bin"</pre>
+      </section>
+    </div>
   </dialog>
 
-  <dialog id="clean-dialog" aria-labelledby="clean-heading">
-    <header class="panel-heading"><h2 id="clean-heading">清理缓存</h2></header>
-    <div class="form-body">
+  <dialog id="burn-dialog" class="modal-dialog" aria-labelledby="burn-heading">
+    <header class="dialog-header">
+      <h2 id="burn-heading" class="panel-title">压制硬字幕</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </form>
+    </header>
+    <form id="burn-form">
+      <div class="dialog-body">
+        <p id="burn-hint" class="dialog-status">打开有视频的工作区后可压制。</p>
+        <fieldset id="burn-fields" class="form-grid" disabled>
+          <label>CRF <input name="crf" type="number" min="0" max="51" step="1" value="23"></label>
+          <label>编码预设 <input name="preset" type="text" value="veryfast"></label>
+          <label class="span-all">输出路径 <input name="out_path" type="text" placeholder="相对于根目录（留空使用默认路径）"></label>
+        </fieldset>
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" id="cancel-burn" class="btn-ghost">取消</button>
+        <button id="burn-submit" type="submit" class="btn-primary" disabled>加入压制队列</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="clean-dialog" class="modal-dialog" aria-labelledby="clean-heading">
+    <header class="dialog-header">
+      <h2 id="clean-heading" class="panel-title">清理缓存</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </form>
+    </header>
+    <div class="dialog-body clean-body">
       <p id="clean-target" class="muted mono"></p>
       <label>起始层级（同时清理后续层级）
         <select id="clean-layer">
-          <option value="l4">L4 · 导出</option><option value="l3">L3 · 翻译</option>
-          <option value="l2">L2 · 切轴</option><option value="l1">L1 · 识别</option>
+          <option value="l4">L4 · 导出</option>
+          <option value="l3">L3 · 翻译</option>
+          <option value="l2">L2 · 切轴</option>
+          <option value="l1">L1 · 识别</option>
           <option value="all">全部 · 删除 .work 目录</option>
         </select>
       </label>
-      <button id="clean-preview" type="button">查看待删除路径</button>
+      <button id="clean-preview" type="button" class="pill-btn ghost-pill">查看待删除路径</button>
       <section id="clean-review" aria-label="待删除路径" hidden>
         <p id="clean-result" role="status"></p>
-        <ul id="clean-paths" class="list output-list"></ul>
+        <ul id="clean-paths" class="list clean-paths mono"></ul>
         <label id="clean-check-label" class="check"><input id="clean-check" type="checkbox">确认删除上列路径</label>
       </section>
     </div>
-    <footer class="form-footer actions">
-      <button id="confirm-clean" class="danger" type="button" disabled>确认清理</button>
-      <form method="dialog"><button id="cancel-clean" type="submit">关闭</button></form>
+    <footer class="dialog-footer">
+      <form method="dialog"><button id="cancel-clean" type="submit" class="btn-ghost">关闭</button></form>
+      <button id="confirm-clean" class="btn-danger" type="button" disabled>确认清理</button>
     </footer>
   </dialog>
 
