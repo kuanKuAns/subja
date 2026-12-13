@@ -15,10 +15,10 @@ from subja.core.typeset import DisplayCue
 
 SrtFormat = Literal["zh", "bilingual", "both"]
 SrtView = Literal["zh", "bilingual"]
-SubtitleStylePreset = Literal["default", "cc_box", "bottom_bar"]
+SubtitleStylePreset = Literal["default", "cc_box"]
 
 SRT_FORMATS: tuple[SrtFormat, ...] = ("zh", "bilingual", "both")
-SUBTITLE_STYLES: tuple[SubtitleStylePreset, ...] = ("default", "cc_box", "bottom_bar")
+SUBTITLE_STYLES: tuple[SubtitleStylePreset, ...] = ("default", "cc_box")
 
 BASE_WIDTH = 1920
 BASE_HEIGHT = 1080
@@ -31,8 +31,6 @@ BASE_ALIGNMENT = 2
 BASE_MARGIN_L = 60
 BASE_MARGIN_R = 60
 BASE_MARGIN_V = 50
-BASE_BAR_Y_TOP = 830
-DEFAULT_BAR_ALPHA = "&H26&"
 
 MIN_FONT_SIZE = 8
 MAX_FONT_SIZE = 320
@@ -61,7 +59,6 @@ DEFAULT_SYSTEM_GOTHIC_SCALE = 0.82
 _FONT_NAME_RE = re.compile(r"^[\w -]{1,80}$")
 _RESOLUTION_RE = re.compile(r"^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$")
 _ASS_COLOUR_RE = re.compile(r"^&H[0-9A-Fa-f]{8}$")
-_ASS_ALPHA_RE = re.compile(r"^&H[0-9A-Fa-f]{2}&$")
 _SRT_TIME_RE = re.compile(r"^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$")
 _SRT_RANGE_RE = re.compile(r"^\s*(\S+)\s*-->\s*(\S+)(?:\s+.*)?$")
 
@@ -87,9 +84,6 @@ class AssStyle:
     border_style: int
     outline_colour: str
     back_colour: str
-    bottom_bar: bool
-    bar_y_top: int
-    bar_alpha: str
     resolution_scale: float
     font_scale: float
 
@@ -200,8 +194,6 @@ def resolve_ass_style(
     available_fonts: Sequence[str] | None = None,
     platform: str = "linux",
     system_gothic_scale: float = DEFAULT_SYSTEM_GOTHIC_SCALE,
-    bar_y_top: int | None = None,
-    bar_alpha: str = DEFAULT_BAR_ALPHA,
 ) -> AssStyle:
     """Resolve an ASS visual preset with resolution scaling and cross-platform font compensation."""
     if preset not in SUBTITLE_STYLES:
@@ -218,8 +210,6 @@ def resolve_ass_style(
         isinstance(margin_v, bool) or not isinstance(margin_v, int) or not (0 <= margin_v <= MAX_MARGIN_V)
     ):
         raise RenderError(f"INVALID_SUBTITLE_MARGIN_V: {margin_v!r}")
-    if not isinstance(bar_alpha, str) or not _ASS_ALPHA_RE.fullmatch(bar_alpha):
-        raise RenderError(f"STYLE_INVALID: bar_alpha={bar_alpha!r}")
 
     res_scale = min(width / BASE_WIDTH, height / BASE_HEIGHT)
     chosen_font = select_font(font, available_fonts=available_fonts, platform=platform)
@@ -237,21 +227,12 @@ def resolve_ass_style(
         shadow_base = 0.0
         outline_colour = "&H26000000"
         back_colour = "&H26000000"
-        bottom_bar = False
-    elif preset == "bottom_bar":
-        border_style = 1
-        outline_base = BASE_OUTLINE
-        shadow_base = BASE_SHADOW
-        outline_colour = "&H00000000"
-        back_colour = "&H00000000"
-        bottom_bar = True
     else:
         border_style = 1
         outline_base = BASE_OUTLINE
         shadow_base = BASE_SHADOW
         outline_colour = "&H00000000"
         back_colour = "&H00000000"
-        bottom_bar = False
 
     for colour in (outline_colour, back_colour):
         if not _ASS_COLOUR_RE.fullmatch(colour):
@@ -262,16 +243,6 @@ def resolve_ass_style(
     margin_l = round(BASE_MARGIN_L * res_scale)
     margin_r = round(BASE_MARGIN_R * res_scale)
     effective_margin_v = margin_v if margin_v is not None else round(BASE_MARGIN_V * res_scale)
-
-    effective_y_top = (
-        bar_y_top if bar_y_top is not None else round(height * BASE_BAR_Y_TOP / BASE_HEIGHT)
-    )
-    if (
-        isinstance(effective_y_top, bool)
-        or not isinstance(effective_y_top, int)
-        or not (0 <= effective_y_top < height)
-    ):
-        raise RenderError(f"STYLE_INVALID: bar_y_top={effective_y_top!r} for height={height}")
 
     return AssStyle(
         preset=preset,
@@ -289,9 +260,6 @@ def resolve_ass_style(
         border_style=border_style,
         outline_colour=outline_colour,
         back_colour=back_colour,
-        bottom_bar=bottom_bar,
-        bar_y_top=effective_y_top,
-        bar_alpha=bar_alpha,
         resolution_scale=res_scale,
         font_scale=f_scale,
     )
@@ -470,25 +438,11 @@ def render_ass(cues: Sequence[DisplayCue], style: AssStyle) -> RenderedAss:
             f"{style.border_style},{style.outline:g},{style.shadow:g},{style.alignment},"
             f"{style.margin_l},{style.margin_r},{style.margin_v},1"
         ),
-    ]
-    drawing = ""
-    if style.bottom_bar:
-        header_lines.append(
-            f"Style: Bar,{style.font},{style.size},&H00FFFFFF,&H000000FF,"
-            f"&H00000000,&H00000000,{style.bold},0,0,0,100,100,0,0,1,0,0,7,0,0,0,1"
-        )
-        drawing = (
-            rf"{{\an7\pos(0,0)\p1\bord0\shad0\1c&H000000&\1a{style.bar_alpha}}}"
-            f"m 0 {style.bar_y_top} l {style.width} {style.bar_y_top} "
-            f"{style.width} {style.height} 0 {style.height}"
-        )
-    header_lines.extend([
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ])
+    ]
 
     events: list[str] = []
-    text_layer = 1 if style.bottom_bar else 0
     for cue in cues:
         start_ms = _require_ms(cue.start_ms, "start_ms")
         end_ms = _require_ms(cue.end_ms, "end_ms")
@@ -498,10 +452,8 @@ def render_ass(cues: Sequence[DisplayCue], style: AssStyle) -> RenderedAss:
             )
         start = format_ass_timestamp(start_ms)
         end = format_ass_timestamp(end_ms)
-        if style.bottom_bar:
-            events.append(f"Dialogue: 0,{start},{end},Bar,,0,0,0,,{drawing}")
         events.append(
-            f"Dialogue: {text_layer},{start},{end},Default,,0,0,0,,{escape_ass_text(cue.text)}"
+            f"Dialogue: 0,{start},{end},Default,,0,0,0,,{escape_ass_text(cue.text)}"
         )
 
     content = "\n".join(header_lines + events) + "\n"
@@ -510,11 +462,9 @@ def render_ass(cues: Sequence[DisplayCue], style: AssStyle) -> RenderedAss:
 
 __all__ = [
     "AssStyle",
-    "BASE_BAR_Y_TOP",
     "BASE_FONT_SIZE",
     "BASE_HEIGHT",
     "BASE_WIDTH",
-    "DEFAULT_BAR_ALPHA",
     "DEFAULT_SYSTEM_GOTHIC_SCALE",
     "MAX_FONT_SIZE",
     "MAX_SYSTEM_GOTHIC_SCALE",

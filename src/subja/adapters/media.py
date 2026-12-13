@@ -185,18 +185,3 @@ def burn_subtitles(
     except (OSError, ValueError) as exc:
         raise MediaError(redact_secrets(str(exc))) from None
     return target
-
-
-def count_ass_packets(path: str | Path, *, ffprobe: str | Path = "ffprobe") -> int:
-    raw = _run(ffprobe, [
-        "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "s:0",
-        "-show_packets", "-show_entries", "packet=stream_index", "-of", "json",
-        str(Path(path).absolute()),
-    ], 30)
-    try:
-        packets = loads_strict_json(raw)["packets"]
-        if not isinstance(packets, list):
-            raise ValueError("packets must be an array")
-        return len(packets)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise MediaError(redact_secrets(f"Invalid ffprobe subtitle packet data: {exc}")) from None

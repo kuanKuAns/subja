@@ -1,7 +1,6 @@
 """Exercise real cache boundaries and renderers with mocked media and HTTP."""
 
 import json
-import warnings
 from contextlib import contextmanager
 from unittest.mock import Mock
 
@@ -42,9 +41,6 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.setattr(pipeline.whisper, f"resolve_{label}", lambda value, file=file: file)
     monkeypatch.setattr(pipeline, "detect_cjk_font", lambda font=None: (font or "SimHei", 0.82))
     monkeypatch.setattr(pipeline, "resolve_executable", lambda name: tmp_path / name)
-    monkeypatch.setattr(pipeline.media, "count_ass_packets", lambda path: sum(
-        line.startswith("Dialogue:") for line in path.read_text(encoding="utf-8").splitlines()
-    ))
     monkeypatch.setenv("SUBJA_OLLAMA_URL", "http://mock.local")
     monkeypatch.setenv("SUBJA_OPENAI_BASE_URL", "http://mock.local/v1")
     monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "fictional-secret-for-tests")
@@ -213,8 +209,8 @@ def test_resume_only_missing_batches(setup):
     assert state["contexts"][-2] == [{"source_text": CUES[0][0], "translated_text": TRANSLATIONS[0]}]
 
 
-@pytest.mark.parametrize("style,event_multiplier", [("cc_box", 1), ("bottom_bar", 2)])
-def test_render_from_workdir_preserves_translation(setup, tmp_path, style, event_multiplier):
+@pytest.mark.parametrize("style", ["default", "cc_box"])
+def test_render_from_workdir_preserves_translation(setup, tmp_path, style):
     video, _, state, _ = setup
     first = run(video, work_dir=tmp_path / "cache")
     work = WorkDir(first.work_dir)
@@ -230,7 +226,7 @@ def test_render_from_workdir_preserves_translation(setup, tmp_path, style, event
     report = read_json_file(work.render_manifest_path)
     assert report["style"]["font_scale"] == 0.82
     assert report["style"]["preset"] == style
-    assert report["ass_event_count"] == event_multiplier * report["cue_count"]
+    assert report["ass_event_count"] == report["cue_count"]
 
 
 @pytest.mark.parametrize("kind", ["positional", "option", "missing-video"])
@@ -336,24 +332,21 @@ def test_openai_usage_and_no_credentials(setup):
         assert "fictional-secret-for-tests" not in path.read_text()
 
 
-def test_burn_reuses_cached_ass_and_checks_event_count(setup, monkeypatch, tmp_path):
+def test_burn_reuses_cached_ass_and_forwards_options(setup, monkeypatch, tmp_path):
     video, _, _, _ = setup
-    result = run(video, style="bottom_bar")
+    result = run(video, style="cc_box")
     work = WorkDir(result.work_dir)
     cached_ass = work.l4_dir / result.outputs["ass"].name
-    count = Mock(return_value=read_json_file(work.render_manifest_path)["ass_event_count"])
-    monkeypatch.setattr(pipeline.media, "count_ass_packets", count)
     encode = Mock(side_effect=lambda source, ass, output, **kw: output)
     monkeypatch.setattr(pipeline.media, "burn_subtitles", encode)
     output = tmp_path / "encoded.mp4"
     assert pipeline.burn_pipeline(video, out=output, crf=21, preset="fast", threads=2,
-                                  audio_codec="copy", verify_ass_packets=True) == output
-    count.assert_called_once_with(cached_ass)
+                                  audio_codec="copy") == output
     encode.assert_called_once_with(video, cached_ass, output, crf=21, preset="fast", threads=2,
                                     audio_codec="copy")
 
 
-def test_run_bottom_bar_burn_checks_packets_and_keeps_work_lock(setup, monkeypatch, tmp_path):
+def test_run_burn_keeps_work_lock(setup, monkeypatch, tmp_path):
     video, _, _, _ = setup
     work = WorkDir(video.with_name(video.name + ".work"))
 
@@ -364,51 +357,8 @@ def test_run_bottom_bar_burn_checks_packets_and_keeps_work_lock(setup, monkeypat
         return output
 
     monkeypatch.setattr(pipeline.media, "burn_subtitles", encode)
-    count = Mock(wraps=pipeline.media.count_ass_packets)
-    monkeypatch.setattr(pipeline.media, "count_ass_packets", count)
-    result = run(video, out_dir=tmp_path / "export", style="bottom_bar", burn=True)
+    result = run(video, out_dir=tmp_path / "export", burn=True)
     assert result.burned_video == tmp_path / "export/episode.subja.mp4"
-    assert [call.args for call in count.call_args_list] == [
-        (work.l4_dir / "episode.ass",), (result.outputs["ass"],),
-    ]
-
-
-@pytest.mark.parametrize("check", ["PASS", "mismatch", "SKIPPED"])
-def test_bottom_bar_render_checks_packets_before_publication(setup, monkeypatch, tmp_path, check):
-    video, _, _, _ = setup
-    work = WorkDir(video.with_name(video.name + ".work"))
-    out = tmp_path / "subtitles"
-    resolve = Mock(return_value=tmp_path / "ffprobe")
-    count = Mock(wraps=pipeline.media.count_ass_packets)
-    if check == "SKIPPED":
-        resolve.side_effect = pipeline.ConfigError("ffprobe unavailable")
-    elif check == "mismatch":
-        count.return_value = 0
-    monkeypatch.setattr(pipeline, "resolve_executable", resolve)
-    monkeypatch.setattr(pipeline.media, "count_ass_packets", count)
-    if check == "mismatch":
-        with pytest.raises(pipeline.PipelineError, match="packet count differs"):
-            run(video, style="bottom_bar", out_dir=out)
-        assert not list(work.l4_dir.iterdir())
-        assert not out.exists()
-        assert work.read_manifest()["layers"]["l4_render"] is None
-    else:
-        with warnings.catch_warnings(record=True) as emitted:
-            warnings.simplefilter("error", RuntimeWarning)
-            result = run(video, style="bottom_bar", out_dir=out)
-        assert all(path.is_file() for path in result.outputs.values())
-        assert read_json_file(work.render_manifest_path)["ass_packet_check"] == check
-        assert work.read_manifest()["layers"]["l4_render"] is not None
-        if check == "SKIPPED":
-            assert len(emitted) == 1 and emitted[0].category is RuntimeWarning
-            assert "ffprobe not found; skipped bottom_bar" in str(emitted[0].message)
-        else:
-            assert emitted == []
-    resolve.assert_called_once_with("ffprobe")
-    if check == "SKIPPED":
-        count.assert_not_called()
-    else:
-        count.assert_called_once_with(work.l4_dir / "episode.ass")
 
 
 def test_clean_cascade_dry_run_and_all(setup):

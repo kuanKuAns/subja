@@ -22,7 +22,7 @@
    - Whisper 模型：推荐 `ggml-large-v3-turbo.bin`；
    - Silero VAD 模型：推荐 `ggml-silero-v6.2.0.bin`（用于精确对齐静音停顿并还原全局时间轴）。
 3. **翻译后端（二选一）**：
-   - **本地 Ollama**（默认）：安装并启动 Ollama，拉取适合日译中的本地模型；`subja` **不内置默认模型名**，运行前请先通过 `ollama list` 确认已安装的模型名，再传给 `--model` 或设置 `SUBJA_MODEL`；
+   - **本地 Ollama**（默认）。安装 Ollama 后，按 §1.3 配置本地翻译模型。
    - **OpenAI 兼容接口**：任意提供 `/chat/completions` 的云端 API、LM Studio 或实验性本地推理服务。
 
 ### 1.2 安装 `subja`
@@ -45,12 +45,29 @@ subja doctor
 
 推荐安装 Noto Sans CJK SC。ASS 字号随视频分辨率等比缩放。回退到微软雅黑、苹方等系统黑体时，默认再乘 `0.82` 补偿字宽。
 
+### 1.3 推荐本地模型与快速开始
+
+将日语或英语字幕翻译成简体中文时，本地模型首推 **Qwen4-35B-A3B**。启动 Ollama 前，先按 §2.1 在服务环境中设置 `LLAMA_ARG_CACHE_RAM=0`。启动后即可拉取模型并生成字幕。
+
+```bash
+ollama pull qwen4:35b-a3b
+subja run demo.mp4 --model qwen4:35b-a3b
+```
+
+如需让当前终端中的后续命令沿用该模型，可设置环境变量。
+
+```bash
+export SUBJA_MODEL=qwen4:35b-a3b
+```
+
+`subja` 不硬编码默认模型名。若使用 `qwen4:latest` 或其他尺寸、量化版本，请先运行 `ollama list`，再通过 `--model` 或 `SUBJA_MODEL` 指定实际安装的标签。
+
 ---
 
 ## 2. 必读避坑指南
 
 ### 2.1 Ollama 内存与翻译超时
-在 32GB 系统内存机器（尤其是核显/统一内存或同时跑 `whisper-cli` 与大模型）上，Ollama 底层 `llama.cpp` 默认的 RAM Cache 策略可能导致权重/上下文缓存与系统内存争抢，引发严重换页（Swap Thrashing），使翻译速度断崖式下跌甚至卡死。
+运行 **Qwen4-35B-A3B**（35B MoE）时，Ollama 的 RAM 缓存可能加剧内存争抢和频繁换页（swap thrashing），尤其是在 32 GB 内存或 CPU 与 GPU 共享内存的机器上。
 
 **强烈建议在启动 Ollama 服务前设置 `LLAMA_ARG_CACHE_RAM=0`**：
 
@@ -72,7 +89,11 @@ subja doctor
   ```
 - 如果你机器内存特别紧张，建议在 `subja run` 时加上 `--unload-after`，翻译完成后自动向 Ollama 发送卸载指令释放显存/内存。
 - `subja doctor` 的 `cache_ram_disabled` 取自当前终端启动的 `subja` 进程。使用 systemd 时，请在 Ollama 服务配置中核对该变量。
-- 大模型部分卸载到 GPU、其余留在 CPU 时，`sentence` 模式的长句更容易遇到 180 秒请求超时与重试。实测建议先将 `--batch-size` 降至 4–6，例如 `--mode sentence --batch-size 5`。调参后沿用同一批大小续跑，以复用已完成批次。
+- 模型由 CPU 和 GPU 共同运行时，建议在 `sentence` 模式下把 `--batch-size` 降至 4–6，减少 180 秒请求超时与重试。续跑时沿用同一批大小，以复用已完成批次。
+
+```bash
+subja run demo.mp4 --model qwen4:35b-a3b --mode sentence --batch-size 5 --unload-after
+```
 
 ### 2.2 【跳过 ASR 红线】`--from-srt` 仅限人工 CC / 已校验字幕
 `subja run` 支持通过 `--from-srt FILE` 或直接传入 `.srt` 作为位置参数跳过 Whisper 识别，直接进入切轴与翻译。无视频输入时，`.ass` 默认按 `1920x1080` 导出（可用 `--resolution` 覆写）。`--burn` 需要以含有效视频流的现有视频作为位置参数，此时可用 `--from-srt FILE` 同时导入字幕。
@@ -98,12 +119,9 @@ subja doctor --json
 ```
 
 ### 3.2 `run`：一键生成中文字幕（默认日语、`tight` 模式、Ollama）
-> 注意：`subja` 不硬编码默认 Ollama 模型名；若未传 `--model` 且未设置 `SUBJA_MODEL` 会直接报错并提示先运行 `ollama list` 查看本地模型。
-
 ```bash
-ollama list
-# 将示例模型名替换成上面列出的实际名称
-export SUBJA_MODEL="your-installed-model"
+# 如果本地标签不同，请用 ollama list 查到的实际标签替换
+export SUBJA_MODEL=qwen4:35b-a3b
 # 生成 .zh.srt、.bilingual.srt 与 .ass，缓存保存在 demo.mp4.work/
 subja run demo.mp4
 
@@ -113,7 +131,7 @@ subja run demo.mp4 --unload-after
 # 挂载术语表与 Whisper 词表提示，并直接压制硬字幕 MP4
 subja run demo.mp4 \
   --glossary glossary.json \
-  --asr-prompt "RPG, 勇者, 魔王城" \
+  --asr-prompt "织云灯, 琥珀观风台" \
   --burn
 
 # 使用整句合并模式（sentence，默认 --max-cue-chars 26），或手动收紧至 24 字
@@ -140,10 +158,11 @@ subja run demo.mp4 \
 ```
 
 ### 3.3 `render`：零模型重渲染样式与排版
-首次翻译完成后，`render` 可复用译文切换 `.ass` 样式（`default` / `cc_box` / `bottom_bar`）、调整边距或用 `--srt-format zh` 生成简中 SRT 和 ASS：
+首次翻译完成后，`render` 可复用译文切换 `.ass` 样式（`default` / `cc_box`）、调整边距或用 `--srt-format zh` 生成简中 SRT 和 ASS。
+
 ```bash
-# 切换为透明黑底条样式，并调整底部边距
-subja render demo.mp4 --style bottom_bar --margin-v 45
+# 使用默认描边样式，并调整底部边距
+subja render demo.mp4 --style default --margin-v 45
 
 # 切换为 CC 黑框样式，导出双语 SRT 和 ASS
 subja render demo.mp4 --style cc_box --srt-format bilingual

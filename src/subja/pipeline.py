@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import warnings
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -23,7 +22,7 @@ from .cache import (
     sha256_canonical_json, sha256_file, sha256_text,
 )
 from .config import (
-    ConfigError, available_cjk_fonts, detect_cjk_font, get_openai_api_key, redact_secrets,
+    available_cjk_fonts, detect_cjk_font, get_openai_api_key, redact_secrets,
     resolve_executable, resolve_model,
     resolve_ollama_url, resolve_openai_base_url, resolve_vad_model, resolve_whisper_bin,
     resolve_whisper_model,
@@ -245,24 +244,7 @@ def _render(work: WorkDir, source: Path, translated: TranslatedUnitsDocument,
         if render.validate_srt_line_counts(srt.get("zh") or render.render_srt(rows)):
             raise PipelineError("Chinese SRT contains a cue with more than two lines.")
         ass = render.render_ass(rows, ass_style)
-        if style == "bottom_bar" and ass.event_count != 2 * len(rows):
-            raise PipelineError("Bottom-bar ASS must contain two events per cue.")
         atomic_write_text(cache_paths["ass"], redact_secrets(ass.content))
-        ass_packet_check = None
-        if style == "bottom_bar":
-            try:
-                resolve_executable("ffprobe")
-            except ConfigError:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("always", RuntimeWarning)
-                    warnings.warn("ffprobe not found; skipped bottom_bar ASS packet count check.",
-                                  RuntimeWarning, stacklevel=2)
-                ass_packet_check = "SKIPPED"
-            else:
-                if media.count_ass_packets(cache_paths["ass"]) != ass.event_count:
-                    cache_paths["ass"].unlink()
-                    raise PipelineError("Bottom-bar ASS packet count differs from its event count.")
-                ass_packet_check = "PASS"
         for kind, content in srt.items():
             atomic_write_text(cache_paths[kind], redact_secrets(content))
         report = {
@@ -274,8 +256,6 @@ def _render(work: WorkDir, source: Path, translated: TranslatedUnitsDocument,
                 for kind, path in cache_paths.items()
             },
         }
-        if ass_packet_check is not None:
-            report["ass_packet_check"] = ass_packet_check
         atomic_write_json(work.render_manifest_path, _safe_data(report))
     for kind, target in outputs.items():
         if target.resolve() != cache_paths[kind].resolve() and (
@@ -366,7 +346,7 @@ def run_pipeline(
             if burn:
                 report_progress("Burn · Encode video")
                 burned = _burn(video, work, ass=outputs["ass"],
-                               out=outputs["ass"].with_suffix(".subja.mp4"), verify_ass_packets=True)
+                               out=outputs["ass"].with_suffix(".subja.mp4"))
         except (Exception, KeyboardInterrupt):
             manifest = work.read_manifest()
             work.write_manifest({**manifest, "status": "incomplete"})
@@ -424,7 +404,7 @@ def render_pipeline(
 
 
 def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="veryfast",
-          threads=0, audio_codec="aac", verify_ass_packets=True) -> Path:
+          threads=0, audio_codec="aac") -> Path:
     if not video.is_file() or video.suffix.lower() == ".srt":
         raise PipelineError("Burn requires an existing video file.")
     if ass is None:
@@ -433,11 +413,6 @@ def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="ver
     ass = Path(ass)
     if not ass.is_file():
         raise PipelineError("ASS file is missing. Run subja render or specify --ass.")
-    if verify_ass_packets:
-        dialogue = [line for line in ass.read_text(encoding="utf-8-sig").splitlines()
-                    if line.startswith("Dialogue:")]
-        if any(",Bar," in line for line in dialogue) and media.count_ass_packets(ass) != len(dialogue):
-            raise PipelineError("Bottom-bar ASS packet count differs from its event count.")
     # The media adapter preflights the filter before encoding.
     return media.burn_subtitles(
         video, ass, out if out is not None else video.with_suffix(".subja.mp4"),
@@ -447,7 +422,7 @@ def _burn(video: Path, work: WorkDir, *, ass=None, out=None, crf=23, preset="ver
 
 def burn_pipeline(
     video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast",
-    threads=0, audio_codec="aac", verify_ass_packets=True,
+    threads=0, audio_codec="aac",
 ) -> Path:
     """Encode a video using an explicit ASS or the latest cached/local ASS."""
     video = Path(video)
@@ -459,7 +434,7 @@ def burn_pipeline(
             except WorkDirNotFoundError:
                 pass
         return _burn(video, work, ass=ass, out=out, crf=crf, preset=preset,
-                     threads=threads, audio_codec=audio_codec, verify_ass_packets=verify_ass_packets)
+                     threads=threads, audio_codec=audio_codec)
 
 
 def _doctor_path(resolve, *args) -> dict:

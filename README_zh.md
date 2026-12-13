@@ -2,11 +2,11 @@
 
 [English](README.md) · [用户使用指南](USER_GUIDE.md)
 
-`subja` 是一个轻量、优先在本地运行的字幕 CLI，主打日语游戏与动画解说视频，也支持英文视频（`--language en`）。它将语音识别与翻译结果排成易读的简体中文字幕。Python 运行时仅依赖 `httpx`、`rich`、`filelock` 和 `platformdirs`。
+`subja` 是一款轻量、本地优先的 CLI，为日语视频生成经过精修排版的简体中文字幕，也支持英语视频（`--language en`）。Python 运行时仅依赖 `httpx`、`rich`、`filelock` 和 `platformdirs`。
 
 - 四层断点缓存分别保存语音识别或 SRT 导入（L1）、切轴（L2）、翻译及批次检查点（L3）和导出（L4）。翻译完成后可以零模型调用快速复渲染。
 - `tight`（默认）采用较紧凑的切轴。`sentence` 先合并较长原句再翻译，译后按停顿锚点重新分条。258 组中日韩异体字归一化仅作用于简体中文导出视图，L3 保存原始译文。
-- 纯 Python 生成简中 SRT、双语 SRT 与 ASS。ASS 提供 `default`、`cc_box`、`bottom_bar` 三套预设，支持按视频分辨率缩放与跨平台字体回退。
+- 纯 Python 生成简中 SRT、双语 SRT 与 ASS。ASS 提供 `default` 和 `cc_box` 两套视觉预设，支持按视频分辨率缩放与跨平台字体回退。
 
 ## 安装与前置依赖
 
@@ -24,28 +24,42 @@ uv run subja --help
 - 本地语音识别需要 `whisper-cli`、GGML Whisper 模型与 Silero VAD 模型。将 `whisper-cli` 加入 `PATH`，模型的自动发现文件名为 `ggml-large-v3-turbo.bin` 与 `ggml-silero-v6.2.0.bin`。也可用 `SUBJA_WHISPER_MODEL`、`SUBJA_VAD_MODEL` 或 `run` 的 `--whisper-model`、`--vad-model` 指定模型路径。
 - 推荐安装 Noto Sans CJK SC 供 ASS 播放与硬字幕压制使用。回退到微软雅黑、苹方等系统黑体时，ASS 字号在分辨率缩放之外默认再乘 `0.82` 补偿字宽。
 
-## 五个命令
+## 推荐本地模型与快速开始
 
-本地翻译请先启动 Ollama，用 `ollama list` 查看已安装模型，将示例模型名替换为实际名称。可通过 `--model` 或 `SUBJA_MODEL` 指定模型。两个翻译后端都要求提供模型名。
+将日语或英语字幕翻译成简体中文时，本地模型首推 **Qwen4-35B-A3B**。先启动 Ollama，再拉取模型并运行 `subja`。
+
+```bash
+ollama pull qwen4:35b-a3b
+subja run demo.mp4 --model qwen4:35b-a3b
+```
+
+如需让当前终端中的后续命令沿用该模型，可设置环境变量。
+
+```bash
+export SUBJA_MODEL=qwen4:35b-a3b
+```
+
+`subja` 不硬编码默认模型名。两个翻译后端都要求通过 `--model` 或 `SUBJA_MODEL` 指定模型。如果使用 `qwen4:latest` 或其他尺寸、量化版本，请先运行 `ollama list`，再填入实际安装的标签。
+
+### Ollama 内存与超时
+
+启动 Ollama 前，在服务环境中设置 `LLAMA_ARG_CACHE_RAM=0`，减少运行这款 35B MoE 模型时的内存争抢和频繁换页。模型由 CPU 和 GPU 共同运行时，建议在 `sentence` 模式下把 `--batch-size` 降至 4–6，减少 180 秒请求超时与重试。加上 `--unload-after` 可在翻译结束后请求 Ollama 卸载模型，释放显存和内存。
+
+```bash
+subja run demo.mp4 --model qwen4:35b-a3b --mode sentence --batch-size 5 --unload-after
+```
+
+## 五个命令
 
 ```bash
 subja doctor --json
-ollama list
-subja run demo.mp4 --model "your-installed-model"
+subja run demo.mp4 --model qwen4:35b-a3b
 subja render demo.mp4 --style cc_box --srt-format bilingual
 subja burn demo.mp4 --ass demo.ass --out demo_hardsub.mp4
 subja clean demo.mp4 --layer l3 --dry-run
 ```
 
 `run` 默认生成 `demo.zh.srt`、`demo.bilingual.srt` 和 `demo.ass`，并在 `demo.mp4.work/` 保存检查点。加 `--burn` 可在同一次运行中压制硬字幕。`render` 复用译文。确认删除 L3 及下游 L4 缓存时，去掉 `clean` 示例中的 `--dry-run` 并按提示确认。
-
-## Ollama 内存与超时
-
-启动 Ollama 前，在服务环境中设置 `LLAMA_ARG_CACHE_RAM=0`，减少 RAM 争抢和频繁换页，共享内存机器尤其适用。大模型部分卸载到 GPU、剩余部分由 CPU 处理时，建议在 `sentence` 模式下从每批 4–6 句开始，减少触发 180 秒请求超时及重试的概率。加 `--unload-after` 可在翻译结束后请求 Ollama 卸载模型并释放显存和内存。
-
-```bash
-subja run demo.mp4 --model "your-installed-model" --mode sentence --batch-size 5 --unload-after
-```
 
 ## 导入已校对的 SRT
 

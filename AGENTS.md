@@ -33,7 +33,7 @@ Must stay 100% deterministic: no file I/O, no network requests, no subprocess ca
 - `core/glossary.py`: `sanitize_asr_prompt()`, glossary validation and normalization (up to 40 entries, `src <= 64`, `dst <= 64`, `note <= 40`, blocking `MODEL_CONTROL_TOKENS`), and prompt glossary formatting.
 - `core/translator.py`: 3-cue sliding context messages (`context_previous`), `<think>...</think>` stripping and batch JSON parsing, `STANDARD_ACRONYMS` (97 acronyms) and `find_stray_english_words()`, `collapse_repeats()`, and structural/semantic translation QC (including numeric normalization and residual Japanese kana detection).
 - `core/typeset.py`: 258-entry `CJK_VARIANT_TO_SIMPLIFIED` mapping (applied only to the export view; never mutates L3 cache), paired delimiter protection (`《「『“（(`), balanced two-line wrapping (`<= 20` chars/line, max 2 lines, spoken-pause space priority), `rebalance_chinese_bad_breaks()`, `split_sentence_translation_rows()`, and `split_long_subtitle_rows()`.
-- `core/render.py`: pure-Python `.srt` generation (`zh` / `bilingual` / `both`, `-->` replaced with `→`) and parsing/line-count checks; pure-Python `.ass` generation (`default` / `cc_box` / `bottom_bar`, resolution scaling and cross-platform font fallback with `0.78–0.85` system gothic font scaling).
+- `core/render.py`: pure-Python `.srt` generation (`zh` / `bilingual` / `both`, `-->` replaced with `→`) and parsing/line-count checks, plus pure-Python `.ass` export with two visual presets (`default` and `cc_box`), resolution scaling, and cross-platform font fallback with `0.78–0.85` system gothic font scaling.
 
 ### 2.2 Application Shell (`src/subja/`)
 Handles I/O, locking, atomic cache persistence, external adapters, and CLI orchestration:

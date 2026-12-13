@@ -181,7 +181,7 @@ class TranslatedUnit:
 | `-l, --language` | `ja \| en` | `ja` | 源视频语音语种 |
 | `--mode` | `tight \| sentence` | `tight` | 切轴与译后分句模式 |
 | `--backend` | `ollama \| openai` | `ollama` | 翻译后端（Ollama 原生或 OpenAI 兼容） |
-| `--model` | `str` | 无硬编码默认（读取 `SUBJA_MODEL`） | 翻译模型名；未传 `--model` 且未设 `SUBJA_MODEL` 时显式报错，并提示先运行 `ollama list` 查看后再指定 |
+| `--model` | `str` | 无硬编码默认（读取 `SUBJA_MODEL`） | 翻译模型名。两者均未设置时抛出 `ConfigError`。Ollama 的错误提示给出 `--model qwen4:35b-a3b` 和 `SUBJA_MODEL=qwen4:35b-a3b` 作为示例，并建议运行 `ollama list` 查看本地已安装的标签 |
 | `--ollama-url` | `URL` | `SUBJA_OLLAMA_URL`，回退 `http://127.0.0.1:11434` | Ollama 服务地址 |
 | `--openai-base-url` | `URL` | `SUBJA_OPENAI_BASE_URL` | OpenAI 兼容端点 Base URL |
 | `--batch-size` | `int` (`1..50`) | Ollama 读 `SUBJA_OLLAMA_BATCH_SIZE`，回退 `tight=15` / `sentence=12`。OpenAI 为 `25` | 单批句数 |
@@ -195,7 +195,7 @@ class TranslatedUnit:
 | `--threads` | `int`（`>= 1`） | `4` | Whisper 解码线程数 `-t` |
 | `--from-srt` | `Path` | `None` | 跳过 ASR，直接导入人工 CC / 已校验 `.srt`；未启用 `--burn` 时不要求视频文件存在 |
 | `--srt-format` | `zh \| bilingual \| both` | `both` | 导出 `.srt` 形态 |
-| `--style` | `default \| cc_box \| bottom_bar` | `default` | `.ass` 视觉预设 |
+| `--style` | `default \| cc_box` | `default` | `.ass` 视觉预设 |
 | `--margin-v` | `int` (`0..300`) | 按分辨率从 `50` 缩放 | `.ass` 底部边距 |
 | `--font` | `str` | 自动按 OS 回退 | 指定字幕字体名 |
 | `--max-cue-chars` | `int`（`>= 1`） | `sentence` 为 `26`，`tight` 为 `40` | 译后单条字幕字符上限 |
@@ -263,7 +263,7 @@ class TranslatedUnit:
   - 幻觉过滤（`amara.org`、`subtitles/transcribed/captioned by`、`字幕作成/字幕提供`、连续重复致谢及高频循环串）与前后 `±80ms` 安全 padding（严禁越过段边界或发生时间重叠）。
 
 ### 5.3 Ollama 原生翻译客户端（`adapters/ollama.py` & `core/translator.py`）
-- **模型选择规则（无硬编码默认模型名）**：禁止在代码或配置中硬编码具体 Ollama 模型名（如私有别名）；当未传 `--model` 且环境变量 `SUBJA_MODEL` 未设置时，立即报错退出，提示用户先执行 `ollama list` 查看本地可用模型后通过 `--model <name>` 或 `SUBJA_MODEL` 指定。
+- **模型选择规则（无硬编码默认模型名）**。优先使用 `--model`，其次读取 `SUBJA_MODEL`。两者均未设置时抛出 `ConfigError`，Ollama 的错误提示给出 `--model qwen4:35b-a3b` 和 `SUBJA_MODEL=qwen4:35b-a3b` 作为示例，并建议先运行 `ollama list` 查看本地已安装的标签。
 - **请求端点与固定负载**：`POST /api/chat`（`timeout=180s`）：
   - `stream=False`、`think=False`、`format="json"`、`keep_alive="5m"`；
   - `options`: `temperature=0.1`、`num_ctx=8192`（**严禁降为 `4096`，工程底线 `6144`**）、`num_predict=4096`。
@@ -276,7 +276,7 @@ class TranslatedUnit:
   - HTTP `429` / `5xx`、网络请求错误、JSON 或索引校验失败时，单批最多尝试 **3 次**（重试前等待 `0.25s`、`0.5s`）；
   - HTTP `500`、超时或非法 JSON 耗尽 3 次后，若 `len(batch) > 1` **递归折半**直至单条 `1`。
 - **漏词校验与净重译（`ja` 源语）**：
-  - 白名单：`STANDARD_ACRONYMS`（97 个常见游戏/影视/IT 缩写）`∪` 当前句 `source_text` 中的英文单词 `∪` 术语表 `src`/`dst` 中的英文单词；
+  - 白名单：`STANDARD_ACRONYMS`（97 个常见影视/娱乐/科技与 IT 缩写）`∪` 当前句 `source_text` 中的英文单词 `∪` 术语表 `src`/`dst` 中的英文单词；
   - 正则 `ENGLISH_WORD = r'(?<![A-Za-z0-9])[A-Za-z]{3,}(?![A-Za-z0-9])'` 命中白名单外英文即视为漏词；
   - **净重译**：仅抽取命中索引对应的原文条目（**不携带上一轮错误译稿**），以 `temperature=0.05` 单独重译一次；仅当新译文的漏词数量严格小于初稿时才采纳替换。
 - **可选卸载**：仅当用户显式开启 `--unload-after` 时，在 `finally` 中向 `POST /api/generate` 发送 `{"model": model, "keep_alive": 0}`（`timeout=30s`）。
@@ -305,13 +305,12 @@ class TranslatedUnit:
 
 ### 5.6 纯 Python `.srt` 与 `.ass` 导出（`core/render.py`）
 - **`.srt` 导出**：支持 `zh`（仅译文）、`bilingual`（中文在上 / 原文在下）、`both`（同时导出 `.zh.srt` 与 `.bilingual.srt`）；`-->` 替换为 `→`；使用纯 Python SRT 解析器校验 `zh` 视图每条不超过 `2` 行，零 `pysubs2`。
-- **`.ass` 3 套视觉预设**（1080p `1920x1080` 基准）：
+- **`.ass` 2 套视觉预设**（1080p `1920x1080` 基准）：
   - 基准参数：`size=82`、`bold=-1`、`outline=4.5`、`shadow=2.5`、`alignment=2`、`margin_l=60`、`margin_r=60`、`margin_v=50`。
   - `default`：`BorderStyle=1`、`Outline=4.5`、`Shadow=2.5`、`OutlineColour=&H00000000`、`BackColour=&H00000000`。
   - `cc_box`：`BorderStyle=3`、`Outline=10`、**`Shadow=0`**、`OutlineColour=&H26000000`、`BackColour=&H26000000`。
-  - `bottom_bar`：`BorderStyle=1`、`Outline=4.5`、`Shadow=2.5`。每条字幕生成 **Layer 0** `Bar` 半透明黑底（`\1c&H000000&\1a&H26&`，基准 `y_top=830`）与 **Layer 1** `Default` 正文。导出时校验 `ffprobe -show_packets` 包数等于 `2 * len(rows)`。若缺少 `ffprobe`，导出时发出警告并记录 `ass_packet_check="SKIPPED"`。
 - **分辨率等比缩放与跨平台字体回退**：
-  - 缩放系数：`scale = min(width / 1920, height / 1080)`（兼顾 16:9 横屏、720p/4K 与竖屏视频），`size`、`outline`、`shadow`、`margin_l/r/v`、`y_top`（`round(height * 830 / 1080)`）按比例缩放，放开 4K 下 `size > 100` 的校验上限（允许 `8..320`）。
+  - 缩放系数：`scale = min(width / 1920, height / 1080)`（兼顾 16:9 横屏、720p/4K 与竖屏视频），`size`、`outline`、`shadow`、`margin_l/r/v` 按比例缩放，放开 4K 下 `size > 100` 的校验上限（允许 `8..320`）。
   - 跨平台字体回退：优先匹配 `Noto Sans CJK SC` / `Source Han Sans SC`（系数 `1.0`）；Linux 回退 `WenQuanYi Micro Hei`、macOS 回退 `PingFang SC` / `Hiragino Sans GB`、Windows 回退 `Microsoft YaHei` / `SimHei`；当回退至系统黑体（`Microsoft YaHei`、`PingFang SC`、`SimHei`、`Hiragino Sans GB` 等字形偏大字体）时，自动将渲染字号乘以 **`0.78~0.85`**（默认 `0.82`）补偿视觉字宽。
 
 ### 5.7 独立硬字幕压制 `burn`（`adapters/media.py`）
@@ -361,9 +360,9 @@ class TranslatedUnit:
 
 ### 6.6 `core/render.py`
 - `RenderError(ValueError)`、`AssStyle`、`RenderedAss(content: str, event_count: int, style: AssStyle)`、`ParsedSrtCue(index: int, start_ms: int, end_ms: int, text: str)`。
-- 字体与样式：`parse_resolution(resolution: str) -> tuple[int, int]`、`select_font(preferred=None, *, available_fonts=None, platform="linux") -> str`、`font_size_factor(font_name: str, *, system_gothic_scale=0.82) -> float`（`0.78..0.85`）、`resolve_ass_style(preset="default", *, width=1920, height=1080, margin_v=None, font=None, available_fonts=None, platform="linux", system_gothic_scale=0.82, bar_y_top=None, bar_alpha="&H26&") -> AssStyle`（缩放系数 `min(width/1920, height/1080)`，4K 字号上限 `8..320`，`bottom_bar` `y_top = round(height * 830 / 1080)`）。
+- 字体与样式：`parse_resolution(resolution: str) -> tuple[int, int]`、`select_font(preferred=None, *, available_fonts=None, platform="linux") -> str`、`font_size_factor(font_name: str, *, system_gothic_scale=0.82) -> float`（`0.78..0.85`）、`resolve_ass_style(preset="default", *, width=1920, height=1080, margin_v=None, font=None, available_fonts=None, platform="linux", system_gothic_scale=0.82) -> AssStyle`（缩放系数 `min(width/1920, height/1080)`，4K 字号上限 `8..320`）。
 - 纯 Python `.srt`（零 `pysubs2`）：`format_srt_timestamp`、`parse_srt_timestamp`、`render_srt(cues, *, fmt="zh")`（`-->` 转 `→`，`bilingual` 为中文在上 / 原文在下）、`render_srt_bundle(cues, *, srt_format="both") -> dict[str, str]`、`parse_srt(content: str) -> list[ParsedSrtCue]`、`validate_srt_line_counts(srt_text: str, *, max_lines=2) -> list[dict[str, Any]]`。
-- 纯 Python `.ass`：`format_ass_timestamp`、`escape_ass_text`、`render_ass(cues, style: AssStyle) -> RenderedAss`（`bottom_bar` 输出 Layer 0 `Bar` + Layer 1 `Default`，`event_count == 2 * len(cues)`）。
+- 纯 Python `.ass`：`format_ass_timestamp`、`escape_ass_text`、`render_ass(cues, style: AssStyle) -> RenderedAss`（每条字幕始终生成一个 Layer 0、样式为 `Default` 的事件，`event_count == len(cues)`）。
 
 ---
 
@@ -371,7 +370,7 @@ class TranslatedUnit:
 
 - `config` 提供 `resolve_model(model=None, *, backend="ollama")`、`resolve_ollama_url(url=None)`、`resolve_openai_base_url(url=None)` 与 `get_openai_api_key()`。显式值优先于环境变量，OpenAI 兼容本地服务可在无密钥时调用。Base URL 支持 HTTP(S) 和可选路径前缀。统一用 `redact_secrets(text, secrets=())` 屏蔽 Bearer 凭据、`sk-…` 与显式及已配置的密钥。
 - `resolve_executable(name, override=None)`、`resolve_whisper_bin(override=None)`、`resolve_whisper_model(override=None)` 与 `resolve_vad_model(override=None)` 返回可用路径，未命中时抛出 `ConfigError`。模型自动探测 `platformdirs` 的用户数据及缓存目录下的 `models/`，使用 `ggml-large-v3-turbo.bin` 和 `ggml-silero-v6.2.0.bin`。 `detect_cjk_font(preferred=None)` 返回 `(font_name, scale)`。
-- `media.probe_media(path, *, ffprobe="ffprobe") -> MediaInfo` 返回 `duration_ms`、`width`、`height` 与 `audio_tracks`（索引、编码、声道、采样率与语言），纯音频分辨率为 `0 × 0`。 `extract_audio_wav(source, output, *, ffmpeg="ffmpeg") -> Path`、`check_subtitles_filter(*, ffmpeg="ffmpeg") -> bool`、`burn_subtitles(source, subtitles, output, *, ffmpeg="ffmpeg", ffprobe="ffprobe", crf=23, preset="veryfast", threads=0, audio_codec="aac") -> Path` 与 `count_ass_packets(path, *, ffprobe="ffprobe") -> int` 处理本地文件。压制支持无音轨视频。进程及校验失败抛出 `MediaError`。
+- `media.probe_media(path, *, ffprobe="ffprobe") -> MediaInfo` 返回 `duration_ms`、`width`、`height` 与 `audio_tracks`（索引、编码、声道、采样率与语言），纯音频分辨率为 `0 × 0`。 `extract_audio_wav(source, output, *, ffmpeg="ffmpeg") -> Path`、`check_subtitles_filter(*, ffmpeg="ffmpeg") -> bool`、`burn_subtitles(source, subtitles, output, *, ffmpeg="ffmpeg", ffprobe="ffprobe", crf=23, preset="veryfast", threads=0, audio_codec="aac") -> Path` 处理本地文件。压制支持无音轨视频。进程及校验失败抛出 `MediaError`。
 - `whisper.run_whisper_asr(audio, work_dir, *, language="ja", whisper_bin=None, whisper_model=None, vad_model=None, threads=4, prompt=None, duration_ms=None) -> AsrDocument` 接受 `WorkDir` 或工作目录路径，采集 L1 原生 JSON 与日志，由调用方提交标准 ASR 缓存。 `import_from_srt(path, *, language="ja", duration_ms=None) -> AsrDocument` 保留原 cue 时间，拒绝重叠或乱序，使用 `imported_srt`。适配器失败抛出 `WhisperError`。
 - 两个翻译模块均提供 `translate(sources, *, model=None, base_url=None, batch_size=None, glossary=None, work_dir=None, binding_hash=None, transport=None) -> tuple[TranslatedUnit, ...]`。语种与模式取自 `SourceUnit`，可注入 HTTPX transport。Ollama 另接收 `num_ctx=8192`（最低 6144）、`unload_after=False`，OpenAI 另接收 `reasoning_effort=""`。一次常规请求最多三次尝试，净重译仅尝试一次并按漏词减少量决定是否采纳。
 - 持久化翻译时须同时提供 `WorkDir` 和 L3 binding hash。调用方持有 `WorkDir.lock()` 并负责最终提交 `translated.json`。适配器校验批次范围及源条目对齐，复用对应缓存，每个原始批次完成后原子落盘。OpenAI 使用 `usage.json` 记录本次调用的请求、重试、拆批次数及 Token 汇总，含失败前已发生的请求。翻译请求或缓存处理失败抛出脱敏后的 `TranslationError`。
@@ -382,7 +381,7 @@ class TranslatedUnit:
 
 - `pipeline.run_pipeline(input_path: str | Path | None = None, *, language="ja", mode="tight", backend="ollama", model=None, ollama_url=None, openai_base_url=None, batch_size=None, reasoning_effort="", unload_after=False, glossary=None, asr_prompt=None, whisper_bin=None, whisper_model=None, vad_model=None, threads=4, from_srt=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None, work_dir=None, burn=False, force_asr=False, force_translate=False, progress: Callable[[str], None] | None = None) -> PipelineResult` 执行 §4.1。结果包含 `work_dir`、`outputs`、`reused_layers` 和可选 `burned_video`。指定视频路径并通过 `--from-srt` 导入时，沿用该视频的工作目录。视频不存在时仍可导出字幕。SRT 导入的 ASR 缓存与视频分辨率独立绑定，顶层 manifest 记录导入路径以防复渲染覆盖原字幕。Whisper 文件标识使用实际路径、大小与修改时间。
 - `pipeline.render_pipeline(input_path: str | Path, *, work_dir=None, srt_format="both", style="default", margin_v=None, font=None, max_cue_chars=None, resolution=None, out_dir=None) -> PipelineResult` 执行 §4.2。直接指定工作目录时，输出名与默认输出位置取自顶层 manifest 的输入路径。复渲染要求顶层 manifest 中的 L3 绑定与完整、有效的译文缓存匹配。
-- `pipeline.burn_pipeline(video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast", threads=0, audio_codec="aac", verify_ass_packets=True) -> Path` 执行 §4.3，编码参数转交 `media.burn_subtitles()`。默认对含 `Bar` 对话事件的 ASS 校验包数，校验通过后才开始压制。
+- `pipeline.burn_pipeline(video: str | Path, *, ass=None, work_dir=None, out=None, crf=23, preset="veryfast", threads=0, audio_codec="aac") -> Path` 执行 §4.3，编码参数转交 `media.burn_subtitles()`。
 - `pipeline.run_doctor(*, ollama_url=None, openai_base_url=None, whisper_bin=None) -> dict` 通过 Ollama `/api/tags` 与 OpenAI 兼容 `/models` 检查连通性，并报告环境变量是否存在。
 - `pipeline.clean_work_dir(input_path: str | Path, *, work_dir=None, layer="l4", all=False, dry_run=False, yes=False, confirm: Callable[[list[Path]], bool] | None = None) -> list[Path]` 从选定层级清理至 L4。`layer="all"` 保留顶层 manifest 和锁，`all=True` 移除工作目录。清理前校验目录和 manifest，拒绝符号链接，整目录清理还会拒绝含无关文件的目录。删除前须提供 `yes=True` 或通过确认回调。`dry_run=True` 返回计划路径。工作目录外的成品保留。工作目录旁的 `.<work-dir-name>.subja.lock` 序列化进入工作目录和整目录清理，以便安全删除内部锁。
 - `cli.build_parser() -> argparse.ArgumentParser` 和 `cli.main(argv: list[str] | None = None) -> int` 暴露 §4 命令。成功返回 0，业务失败返回 1，参数错误返回 2，中断返回 130。非交互删除须使用 `--yes`。

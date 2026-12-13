@@ -2,11 +2,11 @@
 
 [简体中文](README_zh.md) · [User guide (中文)](USER_GUIDE.md)
 
-`subja` is a lightweight, local-first CLI for turning Japanese and English videos into polished Simplified Chinese subtitles. It is designed for Japanese game and anime commentary and supports English audio with `--language en`. Its four Python runtime dependencies are `httpx`, `rich`, `filelock`, and `platformdirs`.
+`subja` is a lightweight, local-first CLI for turning Japanese videos into polished Simplified Chinese subtitles, with support for English videos via `--language en`. Its four Python runtime dependencies are `httpx`, `rich`, `filelock`, and `platformdirs`.
 
 - Four cache layers save recognition or SRT import (L1), segmentation (L2), translation and batch checkpoints (L3), and rendering (L4). Re-export from a completed translation with zero model calls.
 - Choose `tight` (default) for shorter segments or `sentence` to merge the source into longer sentences before translation and split the translated cues around pauses. The export view normalizes 258 CJK character variants to Simplified Chinese and preserves the original cached translations.
-- Pure Python export produces Chinese and bilingual SRT plus ASS with `default`, `cc_box`, and `bottom_bar` styles. ASS scales with video resolution and supports cross-platform font fallback.
+- Pure Python export produces Chinese and bilingual SRT plus ASS with two visual presets, `default` and `cc_box`. ASS scales with video resolution and supports cross-platform font fallback.
 
 ## Install
 
@@ -24,28 +24,42 @@ The first two install the `subja` command. `uv run subja` runs it directly from 
 - For local speech recognition, put `whisper-cli` on `PATH` and provide a GGML Whisper model and a Silero VAD model. The default filenames for automatic discovery are `ggml-large-v3-turbo.bin` and `ggml-silero-v6.2.0.bin`. Set `SUBJA_WHISPER_MODEL` and `SUBJA_VAD_MODEL` to use explicit paths, or pass `--whisper-model` and `--vad-model` to `run`.
 - Install Noto Sans CJK SC for ASS playback and hard subtitles. System fonts such as Microsoft YaHei and PingFang SC get an additional font size multiplier of `0.82` by default.
 
-## Commands
+## Recommended local model and quick start
 
-For local translation, start Ollama and use `ollama list` to find an installed model. Replace the example model name with one from that list. Choose it with `--model` or set `SUBJA_MODEL`. A model name is required for either translation backend.
+**Qwen4-35B-A3B** is the primary recommendation for local Japanese- and English-to-Simplified-Chinese subtitle translation. Start Ollama, then pull the model and run `subja`.
+
+```bash
+ollama pull qwen4:35b-a3b
+subja run demo.mp4 --model qwen4:35b-a3b
+```
+
+Set `SUBJA_MODEL` to reuse the same model for subsequent runs in your shell.
+
+```bash
+export SUBJA_MODEL=qwen4:35b-a3b
+```
+
+`subja` has no hardcoded default model. Both translation backends require a model set through `--model` or `SUBJA_MODEL`. If you use `qwen4:latest` or a different size or quantization, run `ollama list` first and pass the exact installed tag.
+
+### Ollama memory and timeouts
+
+Before starting Ollama, set `LLAMA_ARG_CACHE_RAM=0` in the service environment to reduce RAM contention and swap thrashing with this 35B MoE model. When splitting the model across CPU and GPU, start with a `--batch-size` of 4–6 in `sentence` mode to reduce 180-second request timeouts and retries. Use `--unload-after` to release the model’s VRAM and RAM after translation.
+
+```bash
+subja run demo.mp4 --model qwen4:35b-a3b --mode sentence --batch-size 5 --unload-after
+```
+
+## Commands
 
 ```bash
 subja doctor --json
-ollama list
-subja run demo.mp4 --model "your-installed-model"
+subja run demo.mp4 --model qwen4:35b-a3b
 subja render demo.mp4 --style cc_box --srt-format bilingual
 subja burn demo.mp4 --ass demo.ass --out demo_hardsub.mp4
 subja clean demo.mp4 --layer l3 --dry-run
 ```
 
 `run` exports `demo.zh.srt`, `demo.bilingual.srt`, and `demo.ass` by default, with checkpoints under `demo.mp4.work/`. Add `--burn` to encode the subtitles in the same run. `render` reuses the saved translation. To remove L3 and downstream L4 cache, rerun the `clean` example without `--dry-run` and confirm.
-
-## Ollama memory and timeouts
-
-Set `LLAMA_ARG_CACHE_RAM=0` in the Ollama service environment before starting it to reduce RAM contention and heavy swapping, especially on systems with shared memory. When a large model is split between CPU and GPU, start with a batch size of 4–6 in `sentence` mode to reduce 180-second request timeouts and retries. Add `--unload-after` to ask Ollama to release model memory after translation.
-
-```bash
-subja run demo.mp4 --model "your-installed-model" --mode sentence --batch-size 5 --unload-after
-```
 
 ## Import verified SRT
 

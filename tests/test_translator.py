@@ -55,13 +55,16 @@ class TestPrompts:
 
     def test_japanese_system_prompt_with_glossary(self) -> None:
         prompt = build_system_prompt("ja", GLOSSARY)
-        assert prompt.startswith("将日语游戏和动漫解说字幕译成简洁自然的简体中文。")
+        assert prompt.startswith("将日语视频字幕译成简洁自然的简体中文。")
+        assert "遇到真实存在的作品名、影视剧名、专有名词或人名时，优先使用中文通行正式译名，" in prompt
         assert '{"translations": [{"index": 0, "text": "简体中文"}]}' in prompt
         assert prompt.endswith("\n只读术语表:\n青い港 -> 蓝港 (地名)\nFoo Bar -> Foo Bar")
 
     def test_english_system_prompt(self) -> None:
         prompt = build_system_prompt("en", GLOSSARY)
-        assert prompt.startswith("Translate English gaming and anime commentary subtitles")
+        assert prompt.startswith("Translate English video subtitles into concise, natural Simplified Chinese. ")
+        assert ("For real-world works, films, proper nouns, or person names, prefer the established official "
+                in prompt)
         assert "\nRead-only glossary:\n" in prompt
         assert build_system_prompt("en", None).endswith("glossary without substituting other characters from the same franchise). ")
 

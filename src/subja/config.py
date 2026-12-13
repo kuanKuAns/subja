@@ -45,8 +45,13 @@ def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
 def resolve_model(model: str | None = None, *, backend: str = "ollama") -> str:
     value = (model or "").strip() or os.environ.get("SUBJA_MODEL", "").strip()
     if not value:
-        hint = " Run `ollama list` to see available models." if backend == "ollama" else ""
-        raise ConfigError("Specify a translation model with --model or SUBJA_MODEL." + hint)
+        message = "Specify a translation model with --model or SUBJA_MODEL"
+        if backend == "ollama":
+            message += (
+                " (e.g. --model qwen4:35b-a3b or SUBJA_MODEL=qwen4:35b-a3b)."
+                " Run `ollama list` to see locally installed tags"
+            )
+        raise ConfigError(message + ".")
     return value
 
 

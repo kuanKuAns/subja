@@ -11,7 +11,7 @@ from rich.table import Table
 
 from . import pipeline
 from .config import redact_secrets
-from .core.render import MAX_MARGIN_V, parse_resolution
+from .core.render import MAX_MARGIN_V, SUBTITLE_STYLES, parse_resolution
 from .schema import dumps_strict_json
 
 
@@ -43,7 +43,7 @@ def _resolution(raw: str) -> str:
 
 def _render_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--srt-format", choices=("zh", "bilingual", "both"), default="both")
-    parser.add_argument("--style", choices=("default", "cc_box", "bottom_bar"), default="default")
+    parser.add_argument("--style", choices=SUBTITLE_STYLES, default="default")
     parser.add_argument("--margin-v", type=_integer(0, MAX_MARGIN_V))
     parser.add_argument("--font")
     parser.add_argument("--max-cue-chars", type=_integer(1))
@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             if verbose and result.reused_layers:
                 error_console.print(f"Cache reused  {', '.join(result.reused_layers)}")
         elif command == "burn":
-            burned = pipeline.burn_pipeline(**options, verify_ass_packets=True)
+            burned = pipeline.burn_pipeline(**options)
             console.print(redact_secrets(str(burned)))
         elif command == "doctor":
             json_output = options.pop("json")

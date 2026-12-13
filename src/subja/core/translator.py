@@ -54,7 +54,7 @@ def build_system_prompt(language: str, glossary: Sequence[Mapping[str, str]] | N
         raise ValueError(f"language must be 'ja' or 'en', got {language!r}")
     if language == "ja":
         system = (
-            "将日语游戏和动漫解说字幕译成简洁自然的简体中文。"
+            "将日语视频字幕译成简洁自然的简体中文。"
             "context_previous 仅用于保持上下文连贯，逐条翻译 items，并严格遵守提供的只读术语表。"
             "根据原文和术语表忠实翻译人名、角色名和片假名专名，严禁凭印象换成同一作品系列的其他角色。"
             "译文与原字幕时间轴严格一一对应。仅当同一个词被拆成两条相邻字幕时，才可拼接词根。"
@@ -62,13 +62,13 @@ def build_system_prompt(language: str, glossary: Sequence[Mapping[str, str]] | N
             '只返回 JSON 对象 {"translations": [{"index": 0, "text": "简体中文"}]}。'
             "保留每个原始索引，每个索引只对应一条非空译文。"
             "口语停顿请优先使用自然的中文逗号、句号断句，避免用连续空格代替标点。"
-            "遇到真实存在的影视、动画、游戏、漫画作品名或人名时，优先使用中文通行正式译名，"
+            "遇到真实存在的作品名、影视剧名、专有名词或人名时，优先使用中文通行正式译名，"
             "避免生硬音译（若提供了术语表，仍须严格遵循术语表且严禁串换同系列其他角色名）。"
         )
         heading = "只读术语表"
     else:
         system = (
-            "Translate English gaming and anime commentary subtitles into concise, natural Simplified Chinese. "
+            "Translate English video subtitles into concise, natural Simplified Chinese. "
             "Use context_previous for continuity only. Translate every item in items. Strictly follow the read-only glossary. "
             "Translate person and character names, including katakana names, faithfully from the source and glossary. "
             "Never substitute another character from the same franchise based on prior knowledge. "
@@ -78,7 +78,7 @@ def build_system_prompt(language: str, glossary: Sequence[Mapping[str, str]] | N
             'Return only a JSON object of the form {"translations": [{"index": 0, "text": "简体中文"}]}, '
             "with exactly one non-empty translation for each input index. Preserve the indices. "
             "Use natural Chinese commas and periods for spoken pauses rather than replacing punctuation with spaces. "
-            "For real-world films, anime, games, manga titles, or person names, prefer the established official "
+            "For real-world works, films, proper nouns, or person names, prefer the established official "
             "Simplified Chinese title/name instead of literal transliteration (always strictly following any provided "
             "glossary without substituting other characters from the same franchise). "
         )

@@ -138,7 +138,6 @@ class TestAssPresetsAndScaling:
         assert (style.width, style.height, style.size, style.bold) == (1920, 1080, 82, -1)
         assert (style.border_style, style.outline, style.shadow) == (1, 4.5, 2.5)
         assert (style.margin_l, style.margin_r, style.margin_v) == (60, 60, 50)
-        assert style.bottom_bar is False
 
     def test_cc_box_preset_and_margin_override(self) -> None:
         style = resolve_ass_style("cc_box", margin_v=90)
@@ -156,17 +155,15 @@ class TestAssPresetsAndScaling:
         assert s720.margin_v == round(50 * (720 / 1080))
 
         # 4K allows size > 100 (up to 320)
-        s4k = resolve_ass_style("bottom_bar", width=3840, height=2160)
+        s4k = resolve_ass_style("default", width=3840, height=2160)
         assert s4k.size == 164
         assert s4k.outline == 9.0
         assert s4k.shadow == 5.0
-        assert s4k.bar_y_top == 1660
 
         # Vertical 1080x1920 uses min(1080/1920, 1920/1080) = 0.5625
-        svert = resolve_ass_style("bottom_bar", width=1080, height=1920)
+        svert = resolve_ass_style("default", width=1080, height=1920)
         assert svert.resolution_scale == pytest.approx(1080 / 1920)
         assert svert.size == round(82 * (1080 / 1920))
-        assert svert.bar_y_top == round(1920 * 830 / 1080)
 
     def test_system_gothic_fallback_scales_rendered_font_size(self) -> None:
         style_noto = resolve_ass_style("default", font="Noto Sans CJK SC")
@@ -180,26 +177,31 @@ class TestAssPresetsAndScaling:
         cues = [cue("u-1", 100, 2345, r"测试{标签}\路径" + "\n第二行")]
         rendered = render_ass(cues, style)
         assert rendered.event_count == 1
-        assert "Style: Bar," not in rendered.content
         assert r"Dialogue: 0,0:00:00.10,0:00:02.34,Default,,0,0,0,,测试｛标签｝＼路径\N第二行" in rendered.content
         assert format_ass_timestamp(3_661_090) == "1:01:01.09"
         assert escape_ass_text("{a}\\b\nc") == r"｛a｝＼b\Nc"
 
-    def test_render_ass_bottom_bar_emits_two_layers_and_2x_event_count(self) -> None:
-        style = resolve_ass_style("bottom_bar", width=1920, height=1080)
+    def test_render_ass_cc_box_emits_one_event_per_cue(self) -> None:
+        style = resolve_ass_style("cc_box")
         cues = [
             cue("u-1", 0, 1500, "第一句"),
             cue("u-2", 1600, 3200, "第二句"),
             cue("u-3", 3300, 5000, "第三句"),
         ]
         rendered = render_ass(cues, style)
-        assert rendered.event_count == 2 * len(cues)
-        dialogue_lines = [line for line in rendered.content.splitlines() if line.startswith("Dialogue: ")]
-        assert len(dialogue_lines) == 6
-        assert "Style: Bar,Noto Sans CJK SC,82," in rendered.content
-        assert r"{\an7\pos(0,0)\p1\bord0\shad0\1c&H000000&\1a&H26&}m 0 830 l 1920 830 1920 1080 0 1080" in dialogue_lines[0]
-        assert dialogue_lines[0].startswith("Dialogue: 0,0:00:00.00,0:00:01.50,Bar,")
-        assert dialogue_lines[1].startswith("Dialogue: 1,0:00:00.00,0:00:01.50,Default,")
+        lines = rendered.content.splitlines()
+        style_format = next(line for line in lines if line.startswith("Format: Name,"))
+        style_fields = style_format.removeprefix("Format: ").split(", ")
+        style_lines = [line for line in lines if line.startswith("Style: ")]
+        assert len(style_lines) == 1
+        style_values = style_lines[0].removeprefix("Style: ").split(",")
+        fields = dict(zip(style_fields, style_values, strict=True))
+        assert fields["Name"] == "Default"
+        assert (fields["BorderStyle"], fields["Outline"], fields["Shadow"]) == ("3", "10", "0")
+        dialogue_lines = [line for line in lines if line.startswith("Dialogue: ")]
+        assert len(dialogue_lines) == rendered.event_count == len(cues)
+        assert all(line.startswith("Dialogue: 0,") and line.split(",")[3] == "Default"
+                   for line in dialogue_lines)
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -208,8 +210,6 @@ class TestAssPresetsAndScaling:
             {"margin_v": -1},
             {"margin_v": 301},
             {"margin_v": True},
-            {"bar_alpha": "invalid"},
-            {"bar_y_top": 1080},
             {"width": 50, "height": 1080},
         ],
     )

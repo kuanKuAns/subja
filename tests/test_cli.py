@@ -48,21 +48,6 @@ def test_burn_passes_encoder_options(tmp_path, monkeypatch, capsys):
     assert out.name in capsys.readouterr().out
 
 
-def test_burn_rejects_bottom_bar_packet_mismatch(tmp_path, monkeypatch, capsys):
-    video = tmp_path / "raw.mp4"
-    video.touch()
-    ass = video.with_suffix(".ass")
-    ass.write_text("Dialogue: 0,0:00:01.00,0:00:02.00,Bar,,0,0,0,,opaque\n", encoding="utf-8")
-    count = Mock(return_value=0)
-    encode = Mock()
-    monkeypatch.setattr(pipeline.media, "count_ass_packets", count)
-    monkeypatch.setattr(pipeline.media, "burn_subtitles", encode)
-    assert cli.main(["burn", str(video)]) == 1
-    assert "Bottom-bar ASS packet count differs" in capsys.readouterr().err
-    count.assert_called_once_with(ass)
-    encode.assert_not_called()
-
-
 @pytest.fixture
 def doctor(tmp_path, monkeypatch):
     monkeypatch.setenv("SUBJA_OPENAI_API_KEY", "fictional-doctor-secret")
@@ -165,7 +150,7 @@ def test_missing_model_prompts_for_ollama_list(tmp_path, monkeypatch, capsys):
     srt.touch()
     assert cli.main(["run", str(srt)]) == 1
     error = capsys.readouterr().err
-    assert "ollama list" in error and "--model" in error and "SUBJA_MODEL" in error
+    assert all(part in error for part in ("--model", "SUBJA_MODEL", "qwen4:35b-a3b", "ollama list"))
 
 
 @pytest.mark.parametrize("command,option", [
@@ -173,6 +158,7 @@ def test_missing_model_prompts_for_ollama_list(tmp_path, monkeypatch, capsys):
     (["run", "video.mp4"], ["--threads", "0"]),
     (["run", "video.mp4"], ["--mode", "invalid"]),
     (["render", "video.mp4"], ["--margin-v", "-1"]),
+    (["render", "video.mp4"], ["--style", "unknown"]),
     (["render", "video.mp4"], ["--max-cue-chars", "0"]),
     (["render", "video.mp4"], ["--resolution", "100x1"]),
     (["burn", "video.mp4"], ["--crf", "52"]),

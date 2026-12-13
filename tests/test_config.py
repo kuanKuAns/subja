@@ -20,8 +20,11 @@ def test_model_resolution(monkeypatch):
 
 
 def test_missing_model_help():
-    with pytest.raises(config.ConfigError, match=r"--model.*SUBJA_MODEL.*ollama list"):
+    with pytest.raises(config.ConfigError, match=r"--model.*SUBJA_MODEL.*qwen4:35b-a3b.*ollama list"):
         config.resolve_model()
+    with pytest.raises(config.ConfigError, match=r"--model.*SUBJA_MODEL") as error:
+        config.resolve_model(backend="openai")
+    assert "ollama list" not in str(error.value)
 
 
 def test_ollama_url_precedence(monkeypatch):

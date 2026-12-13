@@ -133,15 +133,6 @@ def test_burn_validates_before_replace(tmp_path, monkeypatch, case):
     assert set(tmp_path.iterdir()) == {subtitles, target}
 
 
-def test_ass_packet_count(tmp_path, monkeypatch):
-    def run(args, **kwargs):
-        assert "-show_packets" in args and "s:0" in args
-        return _process(args, stdout=json.dumps({"packets": [{"stream_index": 0}] * 6}))
-
-    monkeypatch.setattr(media.subprocess, "run", run)
-    assert media.count_ass_packets(tmp_path / "cues.ass") == 2 * 3
-
-
 @pytest.fixture
 def whisper_options(tmp_path, monkeypatch):
     for resolver, filename in (
