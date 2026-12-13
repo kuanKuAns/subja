@@ -10,6 +10,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -31,6 +32,13 @@ from .security import (
 )
 
 _OUTPUT_SUFFIXES = (".zh.srt", ".bilingual.srt", ".ass", ".subja.mp4")
+_STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+_STATIC_HEADERS = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
 _RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)", re.I)
 _URL_USERINFO = re.compile(r"^(https?://)[^/?#]*@", re.I)
 _ABSOLUTE_TEXT = re.compile(
@@ -99,6 +107,7 @@ def create_app(
 ) -> FastAPI:
     jail = PathJail(root)
     registry = MediaRegistry(jail)
+    resolved_static_dir = (Path(__file__).resolve().parent / "static") if static_dir is None else Path(static_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -241,11 +250,47 @@ def create_app(
             "burned_video": jail.to_rel(result.burned_video) if result.burned_video is not None else None,
         })
 
+    def static_response(asset_path: str) -> FileResponse:
+        # ASGI decodes the URL once. Check any remaining encoded path components.
+        spelling = asset_path
+        while True:
+            parts = spelling.replace("\\", "/").split("/")
+            if spelling.startswith(("/", "\\")) or "\x00" in spelling or ".." in parts or any(
+                PureWindowsPath(part).drive for part in parts
+            ):
+                raise PathSecurityError("Expected a safe static asset path.")
+            decoded = unquote(spelling)
+            if decoded == spelling:
+                break
+            spelling = decoded
+
+        if not resolved_static_dir.is_dir():
+            raise FileNotFoundError("Static asset not found.")
+        static_jail = PathJail(resolved_static_dir)
+        relative = Path(asset_path.replace("\\", "/"))
+        asset = static_jail.resolve_path(asset_path, allow_root=True, must_exist=False)
+        if not asset.is_file():
+            for part in (relative, *relative.parents):
+                candidate = static_jail.root / part
+                if candidate.is_symlink() and not candidate.exists():
+                    raise PathSecurityError("Static asset link has no target.")
+            raise FileNotFoundError("Static asset not found.")
+
+        suffix = relative.suffix.lower()
+        if suffix not in _STATIC_TYPES or asset.suffix.lower() != suffix:
+            raise HTTPException(404, "Static asset not found.")
+        return FileResponse(asset, media_type=_STATIC_TYPES[suffix], headers=_STATIC_HEADERS)
+
     @app.get("/", response_class=HTMLResponse)
     def index():
-        if static_dir is not None and (static_dir / "index.html").is_file():
-            return FileResponse(static_dir / "index.html", media_type="text/html")
-        return "<!doctype html><html lang='en'><title>subja</title><h1>subja</h1></html>"
+        try:
+            return static_response("index.html")
+        except (PathSecurityError, FileNotFoundError, HTTPException):
+            return "<!doctype html><html lang='en'><title>subja</title><h1>subja</h1></html>"
+
+    @app.get("/static/{asset_path:path}", response_class=FileResponse)
+    def static_asset(asset_path: str):
+        return static_response(asset_path)
 
     @app.get("/api/health")
     def health():
