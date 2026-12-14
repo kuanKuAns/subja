@@ -22,6 +22,7 @@ const videoPath = /\.(?:mp4|mkv|mov|webm|m4v|avi)$/i;
 const SVG_NS = byId('brand-icon').namespaceURI;
 const THEME_KEY = 'subja_theme';
 const SIDEBAR_KEY = 'subja_sidebar_collapsed';
+const SHOW_WORK_DIRS_KEY = 'subja_show_work_dirs';
 
 const ICONS = {
   directory: [
@@ -258,6 +259,19 @@ function showView(view) {
 
 let directory = '';
 let fileRequest = 0;
+let currentEntries = [];
+let showWorkDirs = readPref(SHOW_WORK_DIRS_KEY) === '1';
+
+function renderFileList() {
+  const entries = showWorkDirs ? currentEntries : currentEntries.filter(entry => entry.kind !== 'work_dir');
+  byId('files-list').replaceChildren(...entries.map(fileRow));
+  highlightSelectedFile();
+  const status = byId('files-status');
+  status.hidden = entries.length > 0;
+  status.textContent = currentEntries.length ?
+    '此目录中的 .work 缓存目录已隐藏，勾选「显示缓存目录」可查看。' : '此目录中没有可用素材。';
+}
+
 async function browse(path = directory) {
   const request = ++fileRequest;
   const status = byId('files-status');
@@ -277,10 +291,9 @@ async function browse(path = directory) {
       crumbs.append(node('span', '/'), button(part, () => browse(destination)));
     }
     crumbs.lastElementChild.setAttribute('aria-current', 'page');
-    byId('files-list').replaceChildren(...data.entries.map(fileRow));
-    highlightSelectedFile();
-    status.hidden = data.entries.length > 0;
-    status.textContent = '此目录中没有可用素材。';
+    currentEntries = data.entries;
+    renderFileList();
+    updateCleanControls();
   } catch (error) {
     if (request === fileRequest) status.textContent = error.message;
   }
@@ -421,7 +434,7 @@ function updateControls() {
   byId('preview-fields').disabled = busy || !ready;
   byId('refresh-workspace').disabled = busy || !workspace;
   byId('export-subtitles').disabled = busy || !ready || dirty;
-  byId('open-clean').disabled = busy || !workspace?.manifest || dirty;
+  updateCleanControls();
   const canBurn = Boolean(burnVideo());
   byId('open-burn').disabled = busy || !canBurn;
   byId('burn-fields').disabled = byId('burn-submit').disabled = busy || !canBurn;
@@ -689,84 +702,173 @@ async function exportSubtitles() {
   });
 }
 
+const WORKSPACE_CLEAN_URL = '/api/workspace/clean';
+const DIRECTORY_CLEAN_URL = '/api/files/clean-caches';
 let cleanPlan = null;
 let cleanBusy = false;
 
-function resetClean() {
+function parentDir(path) {
+  return path.split('/').slice(0, -1).join('/');
+}
+
+function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit += 1;
+  }
+  return Number(bytes.toFixed(1)) + ' ' + units[unit];
+}
+
+function cacheSummary(item) {
+  return item.file_count + ' 个文件 · ' + formatBytes(item.total_bytes);
+}
+
+function directoryHasUnsavedEdits(path) {
+  return dirtyEdits.size > 0 && workspace && parentDir(workspace.work_dir) === path;
+}
+
+function updateCleanControls() {
+  const unavailable = workspaceBusy || cleanBusy;
+  const workspaceUnavailable = unavailable || !workspace?.manifest || dirtyEdits.size > 0;
+  for (const id of ['open-clean', 'clean-workspace-quick', 'clean-layer', 'clean-preview']) {
+    byId(id).disabled = workspaceUnavailable;
+  }
+  byId('open-dir-clean').disabled = byId('clean-directory-quick').disabled = unavailable;
+  for (const id of ['close-clean', 'cancel-clean', 'clean-check']) byId(id).disabled = cleanBusy;
+  byId('clean-target').textContent = workspace?.manifest ? workspace.work_dir : '请先打开包含缓存的视频';
+  byId('clean-dir-target').textContent = directory || '根目录';
+  const planUnavailable = cleanPlan?.url === DIRECTORY_CLEAN_URL ?
+    cleanPlan.body.path !== directory || directoryHasUnsavedEdits(cleanPlan.body.path) :
+    workspaceUnavailable || cleanPlan?.body.target_path !== workspace?.target_path;
+  byId('confirm-clean').disabled = unavailable || !cleanPlan || planUnavailable || !byId('clean-check').checked;
+}
+
+function showCleanReview(message, rows = [], plan = null) {
+  cleanPlan = plan;
+  byId('clean-review').hidden = false;
+  byId('clean-result').textContent = message;
+  byId('clean-paths').hidden = !rows.length;
+  byId('clean-paths').replaceChildren(...rows.map(row => node('li', row)));
+  byId('clean-check-label').hidden = !plan;
+  byId('clean-check').checked = false;
+}
+
+function openCleanDialog() {
   cleanPlan = null;
   byId('clean-review').hidden = true;
-  byId('clean-check').checked = false;
-  byId('confirm-clean').disabled = true;
+  byId('clean-layer').value = 'l4';
+  byId('clean-advanced').open = false;
+  updateCleanControls();
+  byId('clean-dialog').showModal();
 }
 
 async function cleanAction(handler) {
   if (cleanBusy) return;
   cleanBusy = true;
-  for (const id of ['clean-layer', 'clean-preview', 'clean-check', 'cancel-clean', 'confirm-clean']) {
-    byId(id).disabled = true;
-  }
+  updateCleanControls();
   try {
     await handler();
   } catch (error) {
-    byId('clean-review').hidden = false;
-    byId('clean-result').textContent = error.message;
-    if (!cleanPlan) {
-      byId('clean-paths').replaceChildren();
-      byId('clean-check-label').hidden = true;
-    }
+    showCleanReview(error.message);
   } finally {
     cleanBusy = false;
-    for (const id of ['clean-layer', 'clean-preview', 'clean-check', 'cancel-clean']) byId(id).disabled = false;
-    byId('confirm-clean').disabled = !cleanPlan || !byId('clean-check').checked;
+    updateCleanControls();
   }
 }
 
-async function previewCleanup() {
-  resetClean();
+function postCleanup(url, body, dryRun) {
+  return api(url, { method: 'POST', body: { ...body, dry_run: dryRun, confirm: !dryRun } });
+}
+
+async function previewCleanup(layer, quick = false) {
   await cleanAction(async () => {
-    const layer = byId('clean-layer').value;
-    const body = { target_path: workspace.target_path, layer, all: layer === 'all' };
-    const result = await api('/api/workspace/clean', {
-      method: 'POST', body: { ...body, dry_run: true, confirm: false },
-    });
-    const paths = result.paths;
-    byId('clean-review').hidden = false;
-    byId('clean-result').textContent = paths.length ? '以下路径将被删除' : '没有可清理的缓存。';
-    byId('clean-paths').replaceChildren(...paths.map(path => node('li', path, 'mono')));
-    byId('clean-check-label').hidden = !paths.length;
-    if (paths.length) cleanPlan = body;
+    showCleanReview('正在检查临时缓存…');
+    const { target_path, work_dir } = workspace;
+    const body = { target_path, layer, all: layer === 'all' };
+    const { paths } = await postCleanup(WORKSPACE_CLEAN_URL, body, true);
+    if (!paths.length) {
+      showCleanReview('没有可清理的临时缓存。');
+      return;
+    }
+    let message = '以下路径将被删除';
+    if (quick) {
+      const { work_dirs } = await postCleanup(DIRECTORY_CLEAN_URL, { path: parentDir(work_dir) }, true);
+      const item = work_dirs.find(entry => entry.path === work_dir);
+      message = item ? '即将清理 ' + cacheSummary(item) + '。' : '暂时无法统计缓存的文件数量与大小。';
+    }
+    showCleanReview(message, paths, { url: WORKSPACE_CLEAN_URL, body });
   });
 }
 
-async function confirmCleanup() {
-  if (!cleanPlan || !byId('clean-check').checked || cleanPlan.target_path !== workspace.target_path) return;
+async function previewDirectoryCleanup() {
   await cleanAction(async () => {
-    await workspaceAction(async () => {
-      stopPreview();
-      const result = await api('/api/workspace/clean', {
-        method: 'POST', body: { ...cleanPlan, dry_run: false, confirm: true },
-      });
-      const removedTarget = workspace.target_path === workspace.work_dir && cleanPlan.all;
-      const path = removedTarget ?
-        workspace.manifest?.input?.path || workspace.target_path.replace(/\.work$/, '') : workspace.target_path;
-      byId('clean-dialog').close();
-      resetClean();
-      notify('已清理 ' + result.paths.length + ' 个缓存路径。');
-      try {
-        displayWorkspace(await api('/api/workspace', { query: { path } }));
-      } catch (error) {
-        workspace = null;
-        engine.setMedia(null);
-        setWorkspaceLoaded(false);
-        highlightSelectedFile();
-        showCurrentCue();
-        if (!removedTarget || error.status !== 404) notify(error.message, 'bad');
-      }
+    showCleanReview('正在统计当前目录的临时缓存…');
+    const body = { path: directory };
+    const { work_dirs, total_count, total_files, total_bytes } = await postCleanup(DIRECTORY_CLEAN_URL, body, true);
+    if (!total_count) {
+      showCleanReview('当前目录没有可清理的临时缓存');
+      return;
+    }
+    const summary = '共 ' + total_count + ' 个缓存目录 · ' + cacheSummary({ file_count: total_files, total_bytes });
+    const rows = work_dirs.map(item => item.name + ' · ' + cacheSummary(item));
+    if (directoryHasUnsavedEdits(body.path)) {
+      showCleanReview(summary + '。请先保存或放弃当前字幕修改。', rows);
+      return;
+    }
+    showCleanReview(summary, rows, { url: DIRECTORY_CLEAN_URL, body });
+  });
+}
+
+async function refreshCleanedWorkspace(deletedDirectories) {
+  stopPreview();
+  if (!deletedDirectories.includes(workspace.target_path)) {
+    try {
+      const path = workspace.target_path;
+      displayWorkspace(await api('/api/workspace', { query: { path } }));
       applyPreview(null);
       await refreshPreview();
-      browse();
-    });
-  });
+      return;
+    } catch (error) {
+      notify(error.message, 'bad');
+    }
+  }
+  workspace = null;
+  extraOutputs = [];
+  byId('cue-search').value = '';
+  engine.setMedia(null);
+  setWorkspaceLoaded(false);
+  highlightSelectedFile();
+  showCurrentCue();
+  applyPreview(null);
+  byId('preview-status').textContent = '';
+}
+
+async function confirmCleanup() {
+  if (byId('confirm-clean').disabled) return;
+  const { url, body } = cleanPlan;
+  await cleanAction(() => workspaceAction(async () => {
+    const result = await postCleanup(url, body, false);
+    const batch = url === DIRECTORY_CLEAN_URL;
+    const deletedDirectories = batch ? result.deleted.map(item => item.path) : body.all ? result.paths : [];
+    cleanPlan = null;
+    byId('clean-dialog').close();
+    if (batch) {
+      const skipped = result.skipped_locked.length;
+      notify('已清理 ' + result.total_count + ' 个缓存目录，释放 ' + formatBytes(result.total_bytes) +
+        (skipped ? '，跳过 ' + skipped + ' 个占用中的目录。' : '。'));
+    } else {
+      notify(body.all ? '已清理当前工作区的临时缓存。' : '已清理 ' + result.paths.length + ' 个缓存路径。');
+    }
+
+    const removedDirectory = deletedDirectories.find(path => directory === path || directory.startsWith(path + '/'));
+    const filesRefresh = browse(removedDirectory ? parentDir(removedDirectory) : directory);
+    if (workspace && (!batch || deletedDirectories.includes(workspace.work_dir))) {
+      await refreshCleanedWorkspace(deletedDirectories);
+    }
+    await filesRefresh;
+  }));
 }
 
 let backend = 'ollama';
@@ -1169,6 +1271,12 @@ byId('show-workspace').addEventListener('click', () => showView('workspace'));
 byId('show-jobs').addEventListener('click', () => showView('jobs'));
 byId('empty-new-job').addEventListener('click', () => showView('jobs'));
 byId('refresh-files').addEventListener('click', () => browse());
+byId('toggle-work-dirs').checked = showWorkDirs;
+byId('toggle-work-dirs').addEventListener('change', event => {
+  showWorkDirs = event.target.checked;
+  writePref(SHOW_WORK_DIRS_KEY, showWorkDirs ? '1' : '0');
+  renderFileList();
+});
 byId('refresh-workspace').addEventListener('click', action(() => openWorkspace(workspace.target_path)));
 
 // Typesetting controls & segmented pills
@@ -1222,20 +1330,23 @@ byId('discard-edits').addEventListener('click', () => {
 byId('export-subtitles').addEventListener('click', action(exportSubtitles));
 byId('open-burn').addEventListener('click', () => byId('burn-dialog').showModal());
 byId('cancel-burn').addEventListener('click', () => byId('burn-dialog').close());
-byId('open-clean').addEventListener('click', () => {
-  resetClean();
-  byId('clean-target').textContent = workspace.work_dir;
-  byId('clean-layer').value = 'l4';
-  byId('clean-dialog').showModal();
-});
+byId('open-clean').addEventListener('click', openCleanDialog);
+byId('open-dir-clean').addEventListener('click', action(() => {
+  openCleanDialog();
+  return previewDirectoryCleanup();
+}));
 byId('clean-dialog').addEventListener('cancel', event => {
   if (cleanBusy) event.preventDefault();
 });
-byId('clean-layer').addEventListener('change', resetClean);
-byId('clean-preview').addEventListener('click', action(previewCleanup));
-byId('clean-check').addEventListener('change', () => {
-  byId('confirm-clean').disabled = !cleanPlan || !byId('clean-check').checked;
+byId('clean-layer').addEventListener('change', () => {
+  cleanPlan = null;
+  byId('clean-review').hidden = true;
+  updateCleanControls();
 });
+byId('clean-preview').addEventListener('click', action(() => previewCleanup(byId('clean-layer').value)));
+byId('clean-workspace-quick').addEventListener('click', action(() => previewCleanup('all', true)));
+byId('clean-directory-quick').addEventListener('click', action(previewDirectoryCleanup));
+byId('clean-check').addEventListener('change', updateCleanControls);
 byId('confirm-clean').addEventListener('click', action(confirmCleanup));
 byId('open-doctor').addEventListener('click', () => {
   byId('doctor-dialog').showModal();

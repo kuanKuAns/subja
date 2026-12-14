@@ -85,6 +85,20 @@ def test_doctor_assets_include_optional_status_and_default_model_directories(cli
     assert r"%LOCALAPPDATA%\\subja\\models\\" in app
 
 
+def test_static_assets_include_directory_cleanup_controls_and_preference(client):
+    page = client.get("/").text
+    for element_id in ("toggle-work-dirs", "open-dir-clean", "clean-workspace-quick", "clean-directory-quick", "clean-advanced"):
+        assert f'id="{element_id}"' in page
+    for label in ("显示缓存目录", "清理本目录缓存", "一键清理临时缓存", "清理当前目录全部缓存", "高级选项：按阶段分层清理"):
+        assert label in page
+    assert '<input id="toggle-work-dirs" type="checkbox">' in page
+    assert '<details id="clean-advanced" class="accordion">' in page
+    app = client.get("/static/app.js").text
+    assert "/api/files/clean-caches" in app
+    assert "subja_show_work_dirs" in app
+    assert not re.search(r"\btoken\b", page + app + client.get("/static/styles.css").text, re.I)
+
+
 @pytest.mark.parametrize("path", [
     "/static/../server.py",
     "/static/%2e%2e/security.py",

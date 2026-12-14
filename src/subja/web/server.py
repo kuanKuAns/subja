@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import socket
+import stat
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
@@ -26,8 +27,8 @@ from subja.schema import read_json_file
 
 from .jobs import JobManager
 from .schemas import (
-    BurnJobRequest, CancelRequest, CleanRequest, PreviewRequest, RenderRequest, RunJobRequest,
-    UpdateTranslationsRequest,
+    BurnJobRequest, CancelRequest, CleanDirectoryCachesRequest, CleanRequest, PreviewRequest, RenderRequest,
+    RunJobRequest, UpdateTranslationsRequest,
 )
 from .security import (
     VIDEO_SUFFIXES, LocalRequestMiddleware, MediaRegistry, PathJail, PathSecurityError, redact_data, redact_text,
@@ -234,6 +235,46 @@ def create_app(
                 if isinstance(entry, dict) and isinstance(artifact := entry.get("artifact_path"), str):
                     jail.checked(work.root / artifact)
 
+    def cleanable_work(work: WorkDir) -> bool:
+        try:
+            if (work.root == jail.root or work.root.is_symlink() or jail.checked(work.root) != work.root
+                    or work.manifest_path.is_symlink() or not work.manifest_path.is_file()):
+                return False
+            # FileLock can truncate an existing lock file when acquiring it.
+            gate = work.root.with_name(f".{work.root.name}.subja.lock")
+            for lock in (gate, work.lock_path):
+                try:
+                    info = lock.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return False
+            work.read_manifest()
+            check_work(work)
+            known = {*LAYER_ORDER, work.manifest_path.name, work.lock_path.name}
+            prefix = f"{work.manifest_path.name}.tmp."
+            return all(
+                child.name in known or (child.name.startswith(prefix) and child.name.removeprefix(prefix).isdecimal())
+                for child in work.root.iterdir()
+            )
+        except (CacheError, ValueError, OSError):
+            return False
+
+    def cache_size(root_path: Path) -> tuple[int, int]:
+        file_count = total_bytes = 0
+        for current, dirs, files in os.walk(root_path, followlinks=False):
+            parent = Path(current)
+            # Prune symlinks and Windows junctions before os.walk visits them.
+            dirs[:] = [name for name in dirs if not (child := parent / name).is_symlink()
+                       and listed_path(child) == child]
+            for name in files:
+                child = parent / name
+                info = child.lstat()
+                if stat.S_ISREG(info.st_mode) and listed_path(child) == child:
+                    file_count += 1
+                    total_bytes += info.st_size
+        return file_count, total_bytes
+
     def check_exports(work: WorkDir, source: Path, out_dir: Path | None, srt_format: str, burn=False):
         destination = out_dir if out_dir is not None else source.parent
         kinds = ("zh", "bilingual") if srt_format == "both" else (srt_format,)
@@ -351,6 +392,53 @@ def create_app(
                 continue
             entries.append(item)
         return redact_data({"path": jail.to_rel(directory), "entries": entries})
+
+    @app.post("/api/files/clean-caches")
+    def clean_directory_caches(payload: CleanDirectoryCachesRequest):
+        directory = jail.resolve_path(payload.path, allow_root=True)
+        if not directory.is_dir():
+            raise ValueError("Expected a workspace directory.")
+        if not payload.dry_run and not payload.confirm:
+            raise HTTPException(400, "Confirm the cleanup before deleting caches.")
+
+        candidates = []
+        for entry in sorted(directory.iterdir(), key=lambda p: (p.name.casefold(), p.name)):
+            try:
+                if not entry.name.endswith(".work") or entry.is_symlink() or not entry.is_dir():
+                    continue
+                resolved = jail.checked(entry)
+                if resolved != entry or not cleanable_work(WorkDir(resolved)):
+                    continue
+                file_count, total_bytes = cache_size(resolved)
+                candidates.append((resolved, {
+                    "name": entry.name, "path": jail.to_rel(resolved),
+                    "file_count": file_count, "total_bytes": total_bytes,
+                }))
+            except OSError:
+                continue
+
+        items = [item for _, item in candidates]
+        deleted = []
+        skipped_locked = []
+        if not payload.dry_run:
+            for resolved, item in candidates:
+                if not cleanable_work(WorkDir(resolved)):
+                    continue
+                try:
+                    pipeline.clean_work_dir(resolved, layer="all", all=True, dry_run=False, yes=True)
+                except WorkDirLockError as exc:
+                    skipped_locked.append({"name": item["name"], "path": item["path"],
+                                           "reason": _public_text(str(exc))})
+                else:
+                    deleted.append(item)
+
+        totals = items if payload.dry_run else deleted
+        return _public_data(redact_data({
+            "path": jail.to_rel(directory), "dry_run": payload.dry_run, "work_dirs": items,
+            "total_count": len(totals), "total_files": sum(item["file_count"] for item in totals),
+            "total_bytes": sum(item["total_bytes"] for item in totals),
+            "deleted": deleted, "skipped_locked": skipped_locked,
+        }))
 
     @app.get("/api/workspace")
     def workspace(path: str):

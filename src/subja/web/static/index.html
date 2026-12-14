@@ -65,6 +65,10 @@
       </header>
       <div id="sources-body" class="sources-body">
         <nav id="breadcrumbs" class="breadcrumbs" aria-label="当前目录"></nav>
+        <div class="files-toolbar">
+          <label class="check files-toggle"><input id="toggle-work-dirs" type="checkbox"><span>显示缓存目录</span></label>
+          <button type="button" id="open-dir-clean" class="pill-btn ghost-pill files-clean-btn">清理本目录缓存</button>
+        </div>
         <p id="files-status" class="section-note" role="status">正在读取目录…</p>
         <ul id="files-list" class="list file-list"></ul>
       </div>
@@ -444,7 +448,7 @@ export SUBJA_VAD_MODEL="&lt;path-to-models&gt;/ggml-silero-v6.2.0.bin"</pre>
     <header class="dialog-header">
       <h2 id="clean-heading" class="panel-title">清理缓存</h2>
       <form method="dialog">
-        <button type="submit" class="icon-btn" aria-label="关闭">
+        <button id="close-clean" type="submit" class="icon-btn" aria-label="关闭">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M18 6L6 18M6 6l12 12"></path>
           </svg>
@@ -452,21 +456,36 @@ export SUBJA_VAD_MODEL="&lt;path-to-models&gt;/ggml-silero-v6.2.0.bin"</pre>
       </form>
     </header>
     <div class="dialog-body clean-body">
-      <p id="clean-target" class="muted mono"></p>
-      <label>起始层级（同时清理后续层级）
-        <select id="clean-layer">
-          <option value="l4">L4 · 导出</option>
-          <option value="l3">L3 · 翻译</option>
-          <option value="l2">L2 · 切轴</option>
-          <option value="l1">L1 · 识别</option>
-          <option value="all">全部 · 删除 .work 目录</option>
-        </select>
-      </label>
-      <button id="clean-preview" type="button" class="pill-btn ghost-pill">查看待删除路径</button>
-      <section id="clean-review" aria-label="待删除路径" hidden>
+      <p class="clean-notice">仅删除 <code>.work</code> 临时缓存（含音频与中间数据），保留原视频、成品字幕（<code>.srt</code> / <code>.ass</code>）与成品视频。</p>
+      <div class="clean-quick-actions">
+        <div class="clean-action-card">
+          <button id="clean-workspace-quick" type="button" class="pill-btn ghost-pill" aria-describedby="clean-target" disabled>一键清理临时缓存</button>
+          <p id="clean-target">请先打开包含缓存的视频</p>
+        </div>
+        <div class="clean-action-card">
+          <button id="clean-directory-quick" type="button" class="pill-btn ghost-pill" aria-describedby="clean-dir-target">清理当前目录全部缓存</button>
+          <p id="clean-dir-target">根目录</p>
+        </div>
+      </div>
+      <details id="clean-advanced" class="accordion">
+        <summary>高级选项：按阶段分层清理（开发者）</summary>
+        <div class="accordion-body">
+          <label>起始层级（同时清理后续层级）
+            <select id="clean-layer" disabled>
+              <option value="l4">L4 · 导出</option>
+              <option value="l3">L3 · 翻译</option>
+              <option value="l2">L2 · 切轴</option>
+              <option value="l1">L1 · 识别</option>
+              <option value="all">全部 · 删除 .work 目录</option>
+            </select>
+          </label>
+          <button id="clean-preview" type="button" class="pill-btn ghost-pill" disabled>查看待删除路径</button>
+        </div>
+      </details>
+      <section id="clean-review" aria-label="清理预览" hidden>
         <p id="clean-result" role="status"></p>
-        <ul id="clean-paths" class="list clean-paths mono"></ul>
-        <label id="clean-check-label" class="check"><input id="clean-check" type="checkbox">确认删除上列路径</label>
+        <ul id="clean-paths" class="list clean-paths"></ul>
+        <label id="clean-check-label" class="check"><input id="clean-check" type="checkbox">确认删除所选临时缓存</label>
       </section>
     </div>
     <footer class="dialog-footer">

@@ -493,6 +493,21 @@ legend {
   font-weight: 550;
 }
 
+.files-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0 12px 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.files-toggle { gap: 5px; color: var(--text-secondary); }
+.files-toggle, .files-clean-btn { font-size: 0.78rem; }
+.files-clean-btn { padding: 4px 8px; }
+
 .file-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -1485,7 +1500,33 @@ legend {
 }
 
 .clean-body { gap: 12px; }
-#clean-target { overflow-wrap: anywhere; }
+.clean-notice {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+}
+.clean-quick-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+  gap: 8px;
+}
+.clean-action-card {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.clean-action-card p { color: var(--muted); font-size: 0.82rem; overflow-wrap: anywhere; }
+#clean-advanced summary { list-style: revert; }
+#clean-advanced summary::-webkit-details-marker { display: revert; }
+#clean-advanced .accordion-body { display: grid; justify-items: start; gap: 8px; }
+#clean-review { display: grid; gap: 8px; }
 .clean-paths {
   max-height: 160px;
   overflow-y: auto;

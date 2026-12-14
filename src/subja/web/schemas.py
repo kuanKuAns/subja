@@ -113,5 +113,11 @@ class CleanRequest(_Request):
     confirm: StrictBool = False
 
 
+class CleanDirectoryCachesRequest(_Request):
+    path: str = ""
+    dry_run: StrictBool = False
+    confirm: StrictBool = False
+
+
 class CancelRequest(_Request):
     """Cancellation accepts an empty body or an empty JSON object."""

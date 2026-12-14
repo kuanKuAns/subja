@@ -321,6 +321,118 @@ def test_render_checks_destination_and_clean_confirms(tmp_path, workspace):
         assert not work.l4_dir.exists() and work.translated_path.is_file() and (out / "clip.ass").is_file()
 
 
+def test_directory_cache_preview_and_cleanup_are_non_recursive(tmp_path):
+    root = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    original = b"synthetic original or export"
+    for name in ("alpha.mp4", "alpha.zh.srt", "alpha.ass", "alpha.subja.mp4"):
+        (root / name).write_bytes(original)
+
+    alpha = WorkDir(root / "alpha.mp4.work")
+    beta = WorkDir(root / "Beta.mp4.work")
+    nested = WorkDir(root / "sub" / "nested.mp4.work")
+    external = WorkDir(outside / "external.mp4.work")
+    bad = WorkDir(root / "bad.mp4.work")
+    unrelated = WorkDir(root / "unrelated.mp4.work")
+    unsafe = WorkDir(root / "unsafe.mp4.work")
+    for work in (alpha, beta, nested, external, bad, unrelated, unsafe):
+        work.ensure_layout()
+    alpha.audio_wav_path.write_bytes(b"audio")
+    alpha.batch_path(0).write_bytes(b"batch data")
+    alpha_temp = alpha.root / "manifest.json.tmp.123"
+    alpha_temp.write_bytes(b"temp")
+    (alpha.l4_dir / "file-link").symlink_to(root / "alpha.mp4")
+    (alpha.l4_dir / "directory-link").symlink_to(outside, target_is_directory=True)
+    (root / "nested-link.work").symlink_to(nested.root, target_is_directory=True)
+    (root / "escaping-link.work").symlink_to(external.root, target_is_directory=True)
+    (root / "missing-manifest.work").mkdir()
+    linked_manifest = root / "linked-manifest.work"
+    linked_manifest.mkdir()
+    (linked_manifest / "manifest.json").symlink_to(beta.manifest_path)
+    bad.manifest_path.write_text("invalid JSON")
+    (unrelated.root / "keep.txt").write_bytes(original)
+    unsafe.audio_wav_path.symlink_to(root / "escaping-link.work" / "l1_asr" / "audio.wav")
+    data_files = (alpha.manifest_path, alpha.audio_wav_path, alpha.batch_path(0), alpha_temp)
+    entries = [
+        {"name": alpha.root.name, "path": alpha.root.name, "file_count": 4,
+         "total_bytes": sum(path.stat().st_size for path in data_files)},
+        {"name": beta.root.name, "path": beta.root.name, "file_count": 1,
+         "total_bytes": beta.manifest_path.stat().st_size},
+    ]
+
+    route = "/api/files/clean-caches"
+    with TestClient(create_app(root=root), base_url="http://127.0.0.1:8765") as client:
+        preview = client.post(route, json={"dry_run": True})
+        assert preview.status_code == 200
+        assert preview.json() == {
+            "path": ".", "dry_run": True, "work_dirs": entries, "total_count": 2, "total_files": 5,
+            "total_bytes": sum(item["total_bytes"] for item in entries), "deleted": [], "skipped_locked": [],
+        }
+        sub_preview = client.post(route, json={"path": "sub", "dry_run": True}).json()
+        assert sub_preview["path"] == "sub"
+        assert [item["path"] for item in sub_preview["work_dirs"]] == ["sub/nested.mp4.work"]
+        assert client.post(route, json={"dry_run": False, "confirm": False}).status_code == 400
+        assert all(path.is_file() for path in (*data_files, beta.manifest_path))
+        assert not list(root.rglob("*.subja.lock"))
+
+        response = client.post(route, json={"dry_run": False, "confirm": True})
+        assert response.status_code == 200
+        assert response.json() == preview.json() | {"dry_run": False, "deleted": entries}
+        assert not alpha.root.exists() and not beta.root.exists()
+        assert all(work.root.is_dir() for work in (nested, external, bad, unrelated, unsafe))
+        assert (root / "missing-manifest.work").is_dir()
+        assert all((root / name).is_symlink() for name in ("nested-link.work", "escaping-link.work"))
+        assert (linked_manifest / "manifest.json").is_symlink()
+        for name in ("alpha.mp4", "alpha.zh.srt", "alpha.ass", "alpha.subja.mp4"):
+            assert (root / name).read_bytes() == original
+        files = client.get("/api/files").json()["entries"]
+        assert next(item for item in files if item["name"] == "alpha.mp4")["has_work_dir"] is False
+        assert client.post(route, json={"dry_run": True}).json()["total_count"] == 0
+
+
+def test_directory_cleanup_skips_locked_cache_and_continues(tmp_path):
+    locked = WorkDir(tmp_path / "first.mp4.work")
+    unlocked = WorkDir(tmp_path / "second.mp4.work")
+    for work in (locked, unlocked):
+        work.ensure_layout()
+    with locked.lock(), TestClient(create_app(root=tmp_path), base_url="http://127.0.0.1:8765") as client:
+        response = client.post("/api/files/clean-caches", json={"confirm": True})
+        assert response.status_code == 200
+        assert str(tmp_path) not in response.text
+        data = response.json()
+        assert [item["name"] for item in data["work_dirs"]] == [locked.root.name, unlocked.root.name]
+        assert data["deleted"] == data["work_dirs"][1:]
+        assert (data["total_count"], data["total_files"], data["total_bytes"]) == (
+            1, 1, data["deleted"][0]["total_bytes"],
+        )
+        assert len(data["skipped_locked"]) == 1
+        skipped = data["skipped_locked"][0]
+        assert skipped["name"] == skipped["path"] == locked.root.name
+        assert "locked" in skipped["reason"] and str(tmp_path) not in skipped["reason"]
+        assert locked.manifest_path.is_file() and not unlocked.root.exists()
+
+
+def test_directory_clean_rejects_unsafe_paths_origins_and_fields(tmp_path):
+    (tmp_path / "escape").symlink_to(tmp_path.parent, target_is_directory=True)
+    (tmp_path / "clip.mp4").touch()
+    route = "/api/files/clean-caches"
+    with TestClient(create_app(root=tmp_path), base_url="http://127.0.0.1:8765") as client:
+        for headers in ({"Origin": "http://evil.com"}, {"Sec-Fetch-Site": "cross-site"}):
+            assert client.post(route, json={"confirm": True}, headers=headers).status_code == 403
+        for path, status in (("../outside", 403), ("escape", 403), ("clip.mp4", 400)):
+            response = client.post(route, json={"path": path, "dry_run": True})
+            assert response.status_code == status
+            assert str(tmp_path) not in response.text
+        for field in ("api_key", "openai_api_key", "token"):
+            response = client.post(route, json={"dry_run": True, field: "synthetic-private-value"})
+            assert response.status_code == 422
+            assert "synthetic-private-value" not in response.text
+        assert client.post(route, json={"dry_run": "true"}).status_code == 422
+        assert client.post(route, json={"confirm": 1}).status_code == 422
+
+
 @pytest.mark.parametrize("route,body", [
     ("/api/jobs/run", {"input_path": "clip.mp4", "batch_size": True}),
     ("/api/jobs/run", {"input_path": " ", "threads": 2}),
