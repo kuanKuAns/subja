@@ -22,6 +22,8 @@ DEFAULT_MAX_CHARS_PER_LINE = 20
 DEFAULT_MAX_LINES = 2
 DEFAULT_SENTENCE_MAX_CUE_CHARS = 26
 DEFAULT_TIGHT_MAX_CUE_CHARS = 40
+REBALANCE_MAX_GAP_MS = 250
+REBALANCE_MAX_SHIFT_MS = 1000
 
 # 258-entry Japanese/Traditional variant to Simplified Chinese export-view table.
 CJK_VARIANT_TO_SIMPLIFIED = str.maketrans({
@@ -83,6 +85,8 @@ ZH_PHRASE_STARTS = (
 )
 ZH_PAUSE_PUNCTUATION = ("，", "、", "——")
 ZH_SENTENCE_END = ("。", "！", "？")
+_ZH_ALL_SENTENCE_END = ("。", "！", "？", "!", "?")
+_ZH_MODAL_ENDINGS = tuple("吧啊呢嘛啦哦呀哟")
 PAIRED_DELIMITERS: dict[str, str] = dict(zip("《「『“（(", "》」』”）)"))
 _PAIRED_CLOSERS = frozenset(PAIRED_DELIMITERS.values())
 ZH_PAUSE_NEIGHBOR = re.compile(r"[\u3400-\u9fff《「『“（，。！？；、：》」』”）]")
@@ -392,7 +396,7 @@ def wrap_chinese_cue(
 
 def _chinese_forward_shift(left: str, protected: set[int]) -> tuple[str, str] | None:
     for pattern, max_tail, endings in (
-        (rf"[。！？]+[{re.escape(CLOSING_QUOTES)}]*", 20, None),
+        (rf"[。！？!?]+[{re.escape(CLOSING_QUOTES)}]*", 6, None),
         (r"[，、；：]", 5, ZH_FORWARD_TAILS),
     ):
         for match in reversed(list(re.finditer(pattern, left))):
@@ -405,9 +409,14 @@ def _chinese_forward_shift(left: str, protected: set[int]) -> tuple[str, str] | 
             if (
                 visible_tail
                 and tail_width <= max_tail
-                and not any(ch in ZH_SENTENCE_END for ch in tail)
+                and not any(ch in _ZH_ALL_SENTENCE_END for ch in tail)
                 and len(strip_punctuation(head)) >= 4
-                and (endings is None or tail.endswith(endings))
+                and (
+                    tail.endswith(endings) if endings is not None else (
+                        not any(ch in "，、；：,;:" for ch in tail)
+                        and not visible_tail.endswith(_ZH_MODAL_ENDINGS)
+                    )
+                )
             ):
                 return head, tail
     return None
@@ -419,7 +428,7 @@ def _chinese_backward_pull(
     protected: set[int],
 ) -> tuple[str, str, int] | None:
     if (
-        left.rstrip(CLOSING_QUOTES).rstrip().endswith(ZH_SENTENCE_END)
+        left.rstrip(CLOSING_QUOTES).rstrip().endswith(_ZH_ALL_SENTENCE_END)
         or left.endswith(("；", "：", *PAIRED_DELIMITERS))
     ):
         return None
@@ -518,6 +527,13 @@ def _cue_boundary(left: DisplayCue, right: DisplayCue) -> int:
     return (left.end_ms + right.start_ms) // 2
 
 
+def _shift_within_limit(prev: DisplayCue, row: DisplayCue, midpoint: int) -> bool:
+    return all(
+        abs(midpoint - original) <= REBALANCE_MAX_SHIFT_MS
+        for original in (_cue_boundary(prev, row), prev.end_ms, row.start_ms)
+    )
+
+
 def _merge_source_text(left: str, right: str) -> str:
     if not left:
         return right
@@ -546,7 +562,7 @@ def rebalance_chinese_bad_breaks(
         left = prev.text.replace("\n", "").strip()
         right = row.text.replace("\n", "").strip()
         gap = row.start_ms - prev.end_ms
-        if not left or not right or gap >= 800:
+        if not left or not right or gap >= REBALANCE_MAX_GAP_MS:
             output.append(row)
             continue
 
@@ -562,7 +578,7 @@ def rebalance_chinese_bad_breaks(
         joined = left + right
         protected = _paired_protected_indices(joined)
 
-        # Stage 1: Forward shift (sentence-end residual <= 20, or clause residual <= 5)
+        # Stage 1: Forward shift (sentence-end residual <= 6, or clause residual <= 5)
         shift = _chinese_forward_shift(left, protected)
         if shift and duration >= 900:
             head, tail = shift
@@ -570,17 +586,14 @@ def rebalance_chinese_bad_breaks(
             shown_a, shown_b = display(head), display(tail + separator + right)
             estimate = prev.end_ms - round((prev.end_ms - t0) * len(tail) / len(left))
             midpoint = max(t0 + 450, min(t1 - 450, estimate))
-            if shown_a and shown_b and t0 < midpoint < t1:
+            if shown_a and shown_b and t0 < midpoint < t1 and _shift_within_limit(prev, row, midpoint):
                 output[-1] = replace(prev, end_ms=midpoint, text=shown_a)
                 output.append(replace(row, start_ms=midpoint, text=shown_b))
                 continue
 
         # Stage 2: 5-class phrase heuristic cuts
-        if (
-            gap < 600
-            and duration >= 900
-            and not left.rstrip(CLOSING_QUOTES).rstrip().endswith(ZH_SENTENCE_END)
-        ):
+        left_complete = left.rstrip(CLOSING_QUOTES).rstrip().endswith(_ZH_ALL_SENTENCE_END)
+        if duration >= 900 and not left_complete:
             matched_phrase = False
             for cut in _chinese_phrase_cuts(left, right, protected):
                 if cut in protected:
@@ -600,6 +613,8 @@ def rebalance_chinese_bad_breaks(
                 else:
                     estimate = row.start_ms + round((t1 - row.start_ms) * (len(right) - len(b)) / len(right))
                 midpoint = max(t0 + 450, min(t1 - 450, estimate))
+                if not _shift_within_limit(prev, row, midpoint):
+                    continue
                 output[-1] = replace(prev, end_ms=midpoint, text=shown_a)
                 output.append(replace(row, start_ms=midpoint, text=shown_b))
                 matched_phrase = True
@@ -616,15 +631,14 @@ def rebalance_chinese_bad_breaks(
             right_visible = max(1, len(strip_punctuation(right)))
             estimate = row.start_ms + round((t1 - row.start_ms) * visible_head / right_visible)
             midpoint = max(t0 + 450, min(t1 - 450, estimate))
-            if shown_a and shown_b and t0 < midpoint < t1:
+            if shown_a and shown_b and t0 < midpoint < t1 and _shift_within_limit(prev, row, midpoint):
                 output[-1] = replace(prev, end_ms=midpoint, text=shown_a)
                 output.append(replace(row, start_ms=midpoint, text=shown_b))
                 continue
 
         # Stage 4: Dependent tail / dangling word fallback with ±600ms anchor snapping
         if (
-            gap >= 600
-            or left.rstrip(CLOSING_QUOTES).rstrip().endswith(ZH_SENTENCE_END)
+            left_complete
             or not (chinese_dependent_tail(right) or left.endswith(ZH_DANGLING_WORDS))
         ):
             output.append(row)
@@ -674,6 +688,9 @@ def rebalance_chinese_bad_breaks(
             key=lambda t: (abs(t - estimate), t),
             default=max(low, min(high, estimate)),
         )
+        if not _shift_within_limit(prev, row, midpoint):
+            output.append(row)
+            continue
         output[-1] = replace(prev, end_ms=midpoint, text=shown_a)
         output.append(replace(row, start_ms=midpoint, text=shown_b))
     return output

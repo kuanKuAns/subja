@@ -256,6 +256,53 @@ class TestRebalanceChineseBadBreaks:
         ]
         assert rebalance_chinese_bad_breaks(rows) == rows
 
+    @pytest.mark.parametrize("gap", [250, 300, 636])
+    @pytest.mark.parametrize("left, right", [
+        ("我们终于到了。然后", "朝灯塔走去"),
+        ("今晚的星光很好 真的是", "很适合在海边散步"),
+        ("我们终于抵达那座", "木桥。雾正在变浓"),
+        ("出发去海边", "的时候"),
+    ])
+    def test_pause_blocks_all_rebalancing_stages(self, gap, left, right) -> None:
+        rows = [cue("a", 0, 2000, left), cue("b", 2000 + gap, 4000 + gap, right)]
+        nearby = [rows[0], cue("b", 2100, 4100, right)]
+        assert rebalance_chinese_bad_breaks(nearby) != nearby
+        assert rebalance_chinese_bad_breaks(rows) == rows
+
+    @pytest.mark.parametrize("tail", ["风停，潮涨", "今晚去山谷找萤火虫", "一起回家吧"])
+    def test_forward_shift_rejects_clause_tails(self, tail) -> None:
+        rows = [cue("a", 0, 2000, "我们已经到了。" + tail), cue("b", 2100, 4000, "远处传来一阵铃声")]
+        assert rebalance_chinese_bad_breaks(rows) == rows
+
+    @pytest.mark.parametrize("left, right, left_duration, right_duration", [
+        ("月光照到了塔尖。然后", "叫醒守夜人", 7000, 2000),
+        ("月光照到了塔尖，前作", "其实没有这座灯塔", 7000, 2000),
+        ("我们终于抵达那座", "木桥。雾正在变浓", 2000, 8000),
+        ("清晨出发去北边峡谷，沿着石阶一路往上走", "的时候", 9000, 2000),
+    ])
+    def test_boundary_moves_over_one_second_are_rejected(
+        self, left, right, left_duration, right_duration
+    ) -> None:
+        rows = [
+            cue("a", 0, left_duration, left),
+            cue("b", left_duration + 100, left_duration + 100 + right_duration, right),
+        ]
+        nearby = [cue("a", 0, 2000, left), cue("b", 2100, 4100, right)]
+        assert rebalance_chinese_bad_breaks(nearby) != nearby
+        assert rebalance_chinese_bad_breaks(rows) == rows
+
+    @pytest.mark.parametrize("ending", ["?", "!"])
+    @pytest.mark.parametrize("right", ["木桥。雾正在变浓", "的时候"])
+    def test_ascii_sentence_end_blocks_pulling(self, ending, right) -> None:
+        rows = [cue("a", 0, 2000, f"「你看到月亮了吗{ending}」"), cue("b", 2100, 4100, right)]
+        assert rebalance_chinese_bad_breaks(rows) == rows
+
+    def test_ascii_sentence_end_supports_a_short_forward_shift(self) -> None:
+        rows = [cue("a", 0, 2000, "「你看到月亮了吗?」然后"), cue("b", 2100, 4100, "指向那座灯塔")]
+        assert [row.text for row in rebalance_chinese_bad_breaks(rows)] == [
+            "「你看到月亮了吗?」", "然后指向那座灯塔",
+        ]
+
 
 class TestSplitSentenceAndLongRows:
     def test_sentence_default_max_cue_chars_is_26_and_supports_override(self) -> None:

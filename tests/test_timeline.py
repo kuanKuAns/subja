@@ -75,6 +75,14 @@ class TestRemap:
         vad = [(0, 1000, 5000, 6000), (1200, 2200, 9000, 10000)]
         assert remap_vad_timestamp(1100, vad) == 7500
 
+    def test_restore_keeps_splice_padding_close_to_speech(self) -> None:
+        vad = [(0, 1000, 5000, 6000), (1200, 2200, 21000, 22000)]
+        tokens = [("月", 1020, 1100), ("星", 1101, 1180)]
+        assert restore_whisper_times(tokens, 6000, 21000, vad) == [
+            ("月", 6020, 6100), ("星", 20901, 20980),
+        ]
+        assert restore_whisper_times(tokens[:1], 6000, 6100, vad) == [("月", 6020, 6100)]
+
     def test_restore_uses_vad_map_when_it_fits_the_segment_better(self) -> None:
         tokens = [("今日は", 0, 800), ("晴れ", 800, 1500)]
         restored = restore_whisper_times(tokens, 10000, 11500, [(0, 1500, 10000, 11500)])
@@ -228,8 +236,73 @@ class TestBuildAsrDocument:
     def test_zero_length_units_are_made_schema_valid(self) -> None:
         doc = document(segment([("あ", 500, 500), ("い", 500, 900)]))
         spans = [(s.start_ms, s.end_ms) for s in doc.spans]
-        assert all(a < b for a, b in spans)
-        assert all(spans[i][1] <= spans[i + 1][0] for i in range(len(spans) - 1))
+        assert spans == [(500, 700), (700, 900)]
+
+    @pytest.mark.parametrize("prefix", [
+        [("灯台", 800, 1810)],
+        [("灯", 800, 1300), ("台", 1300, 1810)],
+        [("赤い", 800, 1100), ("灯", 1100, 1400), ("台", 1400, 1810)],
+    ])
+    def test_leading_prefix_snaps_across_a_long_vad_gap(self, prefix) -> None:
+        vad = [(0, 1000, 0, 1000), (1200, 2400, 1800, 3000)]
+        doc = document(segment([*prefix, ("が見える", 1810, 2800)]), vad_map=vad)
+        assert doc.segments[0].start_ms == doc.spans[0].start_ms == 1800
+        assert doc.timing_quality.stretched_clamped_count == len(prefix)
+        assert [s.text for s in doc.spans] == [*(u[0] for u in prefix), "が見える"]
+        assert all(a.start_ms < a.end_ms == b.start_ms for a, b in zip(doc.spans, doc.spans[1:]))
+
+    def test_leading_prefix_snaps_after_previous_segment_vad_tail_bleed(self) -> None:
+        vad = [(0, 900, 100, 1000), (1100, 2150, 1250, 2300)]
+        drifting = segment([("月が", 850, 1271), ("昇る", 1280, 2000)])
+        assert document(drifting, vad_map=vad).spans[0].start_ms == 850
+        doc = document(segment([("星を見た", 200, 1000)]), drifting, vad_map=vad)
+        assert [(s.start_ms, s.end_ms) for s in doc.segments] == [(200, 1000), (1250, 2000)]
+        assert [(s.start_ms, s.end_ms) for s in doc.spans[1:]] == [(1250, 1271), (1280, 2000)]
+
+    def test_leading_snap_extends_a_single_unit_past_a_blip(self) -> None:
+        vad = [(0, 800, 1200, 2000)]
+        doc = document(segment([("月だ", 800, 1210)], seg_to=1700), vad_map=vad)
+        assert (doc.spans[0].start_ms, doc.spans[0].end_ms) == (1200, 1450)
+        assert doc.segments[0].start_ms == 1200
+
+    @pytest.mark.parametrize("tokens, expected", [
+        ([("光", 500, 1100), ("る", 1100, 1300)], [(500, 960), (960, 1000)]),
+        ([("レ", 500, 1060), ("ーザ", 1060, 1160), ("ー光", 1160, 1300)], [(500, 1000)]),
+        ([("カ", 500, 1060), ("タ", 1060, 1160), ("カナ", 1160, 1300)],
+         [(500, 920), (920, 947), (947, 1000)]),
+    ])
+    def test_trailing_spill_packs_tightly_at_the_vad_end(self, tokens, expected) -> None:
+        vad = [(0, 1000, 0, 1000), (1200, 2200, 2000, 3000)]
+        doc = document(segment(tokens), vad_map=vad)
+        assert doc.segments[0].end_ms == 1000
+        assert [(s.start_ms, s.end_ms) for s in doc.spans] == expected
+        assert "".join(s.text for s in doc.spans) == "".join(t[0] for t in tokens)
+
+    def test_collapsed_trailing_sentence_borrows_time_from_the_head(self) -> None:
+        doc = document(segment([("鳥が飛ぶ。", 100, 900), ("月へ", 900, 900), ("行く。", 900, 900)]))
+        head, *tail = doc.spans
+        assert head.start_ms == 100 and tail[-1].end_ms == 900
+        assert head.end_ms == tail[0].start_ms and tail[0].end_ms == tail[1].start_ms
+        assert all(s.end_ms - s.start_ms >= 50 for s in tail)
+
+    @pytest.mark.parametrize("vad_end, next_start, duration, expected_end", [
+        (700, 800, 1500, 700),
+        (1000, 680, 1500, 680),
+        (1000, None, 660, 660),
+        (1000, None, None, 750),
+    ])
+    def test_degenerate_segment_expands_within_available_headroom(
+        self, vad_end, next_start, duration, expected_end
+    ) -> None:
+        raw = [segment([("星", 500, 501)])]
+        if next_start is not None:
+            raw.append(segment([("月が出る", next_start, 1300)]))
+        doc = build_asr_document(
+            payload(*raw), "ja", vad_map=[(0, vad_end - 100, 100, vad_end)], duration_ms=duration
+        )
+        assert doc.segments[0].end_ms == doc.spans[0].end_ms == expected_end
+        if next_start is not None:
+            assert expected_end <= doc.segments[1].start_ms == doc.spans[1].start_ms
 
     def test_all_timestamps_are_plain_ints_and_document_roundtrips(self, tmp_path) -> None:
         raw = payload(segment([("今日は", 100, 600), ("晴れ", 600, 1500)]))

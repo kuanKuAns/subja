@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from subja.core.segment import (
@@ -20,7 +22,7 @@ from subja.core.segment import (
     whisper_groups,
     whisper_pause_seals,
 )
-from subja.schema import SourceUnitsDocument
+from subja.schema import SourceUnitsDocument, VadSpan
 from tests.helpers import document, segment
 
 Unit = tuple[str, int, int]
@@ -204,6 +206,16 @@ class TestPauseSealsAndGroups:
         stream = units(("はい", 300, 0), ("そうです", 500, 1200))
         assert texts(whisper_groups(stream, True, "tight")) == [["はい", "そうです"]]
 
+    @pytest.mark.parametrize("left, right, duration", [
+        ("青く光っているレー", "ザーが見える", 800),
+        ("灯台から小さな船を見", "たと聞いた", 800),
+        ("灯台の光が見える", "よ!", 100),
+    ])
+    def test_word_and_tiny_tail_survive_shorter_pause_seals(self, left, right, duration) -> None:
+        for gap, expected in [(1200, [[left, right]]), (2000, [[left], [right]])]:
+            stream = units((left, 1200, 0), (right, duration, gap))
+            assert texts(whisper_groups(stream, True, "tight")) == expected
+
 
 class TestVerbTailAndMerge:
     def test_verb_tail_detection(self) -> None:
@@ -219,6 +231,10 @@ class TestVerbTailAndMerge:
 
     def test_verb_tail_is_not_pulled_across_a_sentence_end(self) -> None:
         cues = [("明日は友達と公園で遊ぶ予定です。", 0, 3000), ("そうですが", 3200, 4400)]
+        assert merge_whisper_fragments(cues, True, "tight") == cues
+
+    def test_verb_tail_pull_respects_the_350ms_pause(self) -> None:
+        cues = [("月の裏で船を待つ予定", 0, 1500), ("そうですが", 1850, 2650)]
         assert merge_whisper_fragments(cues, True, "tight") == cues
 
     def test_short_fragments_merge_with_the_closest_neighbour(self) -> None:
@@ -265,15 +281,53 @@ class TestRegroupWhisperTranscription:
             ("今日は天気がとてもいいです", 1000, 4200, (0, 1))
         ]
 
-    def test_mid_length_pause_depends_on_pacing(self) -> None:
+    @pytest.mark.parametrize("gap, sentence_count", [(500, 1), (800, 2)])
+    def test_mid_length_pause_depends_on_pacing(self, gap, sentence_count) -> None:
         doc = document(
-            segment([("今日はとても天気が良くて", 1000, 3000)]),
-            segment([("散歩に出かけたいです", 3800, 5500)]),
+            segment([("灯台の光を目印に", 1000, 3000)]),
+            segment([("月の港へ向かう", 3000 + gap, 5500)]),
         )
         tight = regroup_whisper_transcription(doc, "tight")
         sentence = regroup_whisper_transcription(doc, "sentence")
-        assert [c.text for c in tight] == ["今日はとても天気が良くて散歩に出かけたいです"]
-        assert [c.text for c in sentence] == ["今日はとても天気が良くて", "散歩に出かけたいです"]
+        assert [c.text for c in tight] == ["灯台の光を目印に", "月の港へ向かう"]
+        assert len(sentence) == sentence_count
+        assert "".join(c.text for c in sentence) == "灯台の光を目印に月の港へ向かう"
+
+    @pytest.mark.parametrize("span_gap, vad_map", [
+        (350, ()),
+        (210, (VadSpan(0, 990, 0, 990), VadSpan(1190, 1800, 1390, 2000))),
+    ])
+    def test_tight_preserves_a_pause_between_short_unpunctuated_cues(self, span_gap, vad_map) -> None:
+        doc = document(segment([("月の町", 0, 1080)]), segment([("星の港", 1080 + span_gap, 2000)]))
+        # Keep the span timing so the second case exercises a VAD gap larger than the visible gap.
+        doc = replace(doc, vad_map=vad_map)
+        assert [c.text for c in regroup_whisper_transcription(doc)] == ["月の町", "星の港"]
+
+    def test_ellipsis_seals_a_tight_cue_at_the_l1_boundary(self) -> None:
+        doc = document(segment([("月の町…」", 0, 1000)]), segment([("星の港", 1100, 2100)]))
+        assert [c.text for c in regroup_whisper_transcription(doc)] == ["月の町…」", "星の港"]
+
+    @pytest.mark.parametrize("chunk_size", [2, 6])
+    def test_tight_continuous_speech_splits_at_safe_boundaries(self, chunk_size) -> None:
+        words = ["月のレー", "ザーを調べて", "港で船を見", "た朝の話", "星へ出発", "月の駅前"]
+        stream = units(*[(text, 2000, 0) for text in words])
+        doc = document(*(segment(stream[i:i + chunk_size]) for i in range(0, len(stream), chunk_size)))
+        cues = regroup_whisper_transcription(doc)
+        assert "".join(c.text for c in cues) == "".join(words)
+        assert all(c.end_ms - c.start_ms <= 7000 for c in cues)
+        assert not any(c.text.endswith(("レー", "船を見")) for c in cues)
+
+    def test_tight_padding_keeps_a_7000ms_cue_within_the_cap(self) -> None:
+        doc = document(segment([("月の港から灯台を眺める", 100, 7100)], seg_from=0, seg_to=7200))
+        [cue] = regroup_whisper_transcription(doc)
+        assert (cue.start_ms, cue.end_ms) == (100, 7100)
+
+    def test_tiny_trailing_particle_attaches_after_a_segment_pause(self) -> None:
+        doc = document(segment([("灯台に着いた", 0, 1200)]), segment([("よ!", 1650, 1750)]))
+        [cue] = regroup_whisper_transcription(doc)
+        assert (cue.text, cue.start_ms, cue.end_ms, cue.source_segment_indices) == (
+            "灯台に着いたよ!", 0, 1750, (0, 1),
+        )
 
     def test_padding_is_limited_by_the_whisper_segment(self) -> None:
         doc = document(
@@ -415,15 +469,16 @@ class TestSourceUnitEntryPoints:
         ]
         assert anchors == ()
 
-    def test_segment_asr_document_dispatches_on_mode(self) -> None:
+    @pytest.mark.parametrize("gap, sentence_count", [(500, 1), (800, 2)])
+    def test_segment_asr_document_dispatches_on_mode(self, gap, sentence_count) -> None:
         doc = document(
-            segment([("今日はとても天気が良くて", 1000, 3000)]),
-            segment([("散歩に出かけたいです", 3800, 5500)]),
+            segment([("灯台の光を目印に", 1000, 3000)]),
+            segment([("月の港へ向かう", 3000 + gap, 5500)]),
         )
         tight, tight_anchors = segment_asr_document(doc, "tight")
         sentence, sentence_anchors = segment_asr_document(doc, "sentence")
-        assert [u.mode for u in tight] == ["tight"] and tight_anchors == ()
-        assert [u.mode for u in sentence] == ["sentence", "sentence"]
+        assert [u.mode for u in tight] == ["tight", "tight"] and tight_anchors == ()
+        assert [u.mode for u in sentence] == ["sentence"] * sentence_count
         assert sentence_anchors == ()
         # the tight result is a valid L2 container
         SourceUnitsDocument(language="ja", mode="tight", units=tight)

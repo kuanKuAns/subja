@@ -23,7 +23,7 @@ from subja.core.timeline import (
     sentence_end,
     whisper_length,
 )
-from subja.schema import AsrDocument, PauseAnchor, SourceUnit
+from subja.schema import AsrDocument, PauseAnchor, SourceUnit, VadSpan
 
 Cue = tuple[str, int, int]
 Pacing = Literal["tight", "sentence"]
@@ -39,6 +39,9 @@ JA_VERB_TAILS = (
     "なる", "なった", "こと", "もの", "そう", "よう", "かも", "よね", "だね", "です", "ます", "だ", "た",
 )
 
+TIGHT_SEGMENT_SEAL_GAP_MS = 350
+TIGHT_MAX_MERGE_MS = 6500
+TIGHT_HARD_MAX_MS = 7000
 SENTENCE_MAX_MS = 10000
 SENTENCE_MAX_CHARS = 65
 SENTENCE_SEAL_GAP_MS = 800
@@ -83,6 +86,26 @@ def japanese_verb_tail(text: str) -> bool:
     return 0 < len(body) <= 6 and body.endswith(JA_VERB_TAILS)
 
 
+def _ends_ellipsis(text: str) -> bool:
+    return text.rstrip().rstrip(CLOSING_QUOTES).rstrip().endswith("…")
+
+
+def _is_tiny_tail_unit(text: str, dur_ms: int, japanese: bool) -> bool:
+    return japanese and whisper_length(text, True) <= 2 and dur_ms < 300
+
+
+def _max_vad_silence_gap(vad_map: Sequence[VadSpan], t_start: int, t_end: int) -> int:
+    first = bisect_left(vad_map, t_start - 100, key=lambda span: span.orig_end_ms)
+    largest = 0
+    for i in range(first, len(vad_map) - 1):
+        a_end, b_start = vad_map[i].orig_end_ms, vad_map[i + 1].orig_start_ms
+        if a_end > t_end or b_start > t_end + 100:
+            break
+        if b_start >= t_start:
+            largest = max(largest, b_start - a_end)
+    return largest
+
+
 def join_whisper_text(left: str, right: str, japanese: bool) -> str:
     separator = "" if japanese or right[0] in CLOSING_QUOTES + ".,!?;:%" or left[-1] in "([{" else " "
     return left + separator + right
@@ -117,7 +140,7 @@ def split_whisper_span(
         leading = len(text) - len(text.lstrip())
         lower_balance = 0.25 if tight_ja else 0.35
         tail_end = len(strip_punctuation("".join(text.split()))) if tight_ja else 0
-        first_cut = last_cut = 0
+        first_cut, last_cut = 0, len(text)
         if not duration_only:
             if japanese:
                 first_cut, last_cut = minimum, length - minimum
@@ -127,11 +150,12 @@ def split_whisper_span(
                     result.append(list(span))
                     continue
                 first_cut, last_cut = words[minimum - 1].start() + 1, words[-minimum].end() - 1
-        best = None
+        best = fallback = None
+        allow_fallback = duration_only and pacing == "tight" and duration > TIGHT_HARD_MAX_MS
         offset = 0
         for i, (unit, _, end) in enumerate(span[:-1], 1):
             offset += whisper_length(unit, True) if japanese else len(unit)
-            if not duration_only and not first_cut <= offset <= last_cut:
+            if not first_cut <= offset <= last_cut:
                 continue
             width = offset if japanese else offset - leading - (len(unit) - len(unit.rstrip()))
             if width > 0.75 * window and best is not None and not (best[0] or best[1]):
@@ -141,7 +165,8 @@ def split_whisper_span(
             left = unit.rstrip()
             clause_end = left.rstrip(CLOSING_QUOTES).endswith(clauses)
             gap = max(0, span[i][1] - end)
-            if duration_only and not (clause_end or gap >= 700):
+            needs_fallback = duration_only and not (clause_end or gap >= 700)
+            if needs_fallback and not allow_fallback:
                 continue
             unsafe_boundary = japanese and bool(
                 JA_UNSAFE_BOUNDARY.fullmatch(left[-1:] + span[i][0].lstrip()[:1])
@@ -165,8 +190,13 @@ def split_whisper_span(
                 distance,
                 i,
             )
-            if best is None or key < best:
+            if needs_fallback:
+                if fallback is None or key < fallback:
+                    fallback = key
+            elif best is None or key < best:
                 best = key
+        if best is None:
+            best = fallback
         if best is None:
             result.append(list(span))
         else:
@@ -197,8 +227,13 @@ def whisper_groups(
             and whisper_pause_seals(buffer, [unit], tight_ja)
             and whisper_size("".join(item[0] for item in buffer), japanese) >= (8 if japanese else 5)
         ):
-            out.extend(split_whisper_span(buffer, japanese, pacing))
-            buffer = []
+            unsafe = tight_ja and bool(
+                JA_UNSAFE_BOUNDARY.fullmatch(buffer[-1][0].rstrip()[-1:] + unit[0].lstrip()[:1])
+            )
+            tiny_tail = tight_ja and _is_tiny_tail_unit(unit[0], unit[2] - unit[1], True)
+            if not ((unsafe or tiny_tail) and unit[1] - buffer[-1][2] < 2000):
+                out.extend(split_whisper_span(buffer, japanese, pacing))
+                buffer = []
         buffer.append(unit)
         if sentence_end(unit[0], japanese):
             out.extend(split_whisper_span(buffer, japanese, pacing))
@@ -212,17 +247,37 @@ def merge_whisper_fragments(
     cues: Sequence[Cue], japanese: bool, pacing: Pacing | None = None
 ) -> list[Cue]:
     """Merge short or punctuation-only fragments into neighbours and drop leftover punctuation."""
+    return _merge_whisper_fragments(cues, japanese, pacing, ())
+
+
+def _merge_whisper_fragments(
+    cues: Sequence[Cue], japanese: bool, pacing: Pacing | None, vad_map: Sequence[VadSpan]
+) -> list[Cue]:
+    tight = pacing == "tight"
     cues = list(cues)
     index = 0
     while index < len(cues):
         text, start, end = cues[index]
-        if japanese and pacing == "tight" and index and japanese_verb_tail(text):
+        tiny_tail = tight and _is_tiny_tail_unit(text, end - start, japanese)
+        if japanese and tight and index and (japanese_verb_tail(text) or tiny_tail):
             previous, prev_start, prev_end = cues[index - 1]
-            if not sentence_end(previous, True) and start - prev_end < 1000:
-                cues[index - 1 : index + 1] = [(previous + text, prev_start, max(prev_end, end))]
+            merged = previous + text
+            merged_end = max(prev_end, end)
+            gap = max(start - prev_end, _max_vad_silence_gap(vad_map, prev_end, start))
+            if (
+                not sentence_end(previous, True)
+                and not _ends_ellipsis(previous)
+                and gap < (600 if tiny_tail else TIGHT_SEGMENT_SEAL_GAP_MS)
+                and merged_end - prev_start <= TIGHT_HARD_MAX_MS
+                and (
+                    not tiny_tail
+                    or (whisper_length(merged, True) <= 36 and merged_end - prev_start <= TIGHT_MAX_MERGE_MS)
+                )
+            ):
+                cues[index - 1 : index + 1] = [(merged, prev_start, merged_end)]
                 continue
         punct = is_punctuation_only(text)
-        complete = japanese and text.rstrip(CLOSING_QUOTES).endswith(("！", "？", "!", "?"))
+        complete = japanese and not tiny_tail and text.rstrip(CLOSING_QUOTES).endswith(("！", "？", "!", "?"))
         short = whisper_size(text, japanese) <= (4 if japanese else 2)
         if not punct and (complete or (end - start >= 700 and not short)):
             index += 1
@@ -234,14 +289,20 @@ def merge_whisper_fragments(
             left, right = sorted((index, neighbor))
             a, a_start, a_end = cues[left]
             b, b_start, b_end = cues[right]
-            if sentence_end(a, japanese) and not is_punctuation_only(b):
+            left_sealed = sentence_end(a, japanese) or (tight and japanese and _ends_ellipsis(a))
+            if left_sealed and not is_punctuation_only(b):
                 continue
             merged = join_whisper_text(a, b, japanese)
             merged_end = max(a_end, b_end)
+            gap = b_start - a_end
+            gap_limit = 600
+            if tight and not punct:
+                gap = max(gap, _max_vad_silence_gap(vad_map, a_end, b_start))
+                gap_limit = TIGHT_SEGMENT_SEAL_GAP_MS
             if (
-                b_start - a_end < 600
+                gap < gap_limit
                 and whisper_length(merged, japanese) <= (36 if japanese else 72)
-                and merged_end - a_start <= 6500
+                and merged_end - a_start <= TIGHT_MAX_MERGE_MS
             ):
                 n_start, n_end = cues[neighbor][1:]
                 options.append(
@@ -320,7 +381,7 @@ def regroup_whisper_transcription(doc: AsrDocument, pacing: Pacing = "tight") ->
     if pacing not in ("tight", "sentence"):
         raise ValueError(f"pacing must be 'tight' or 'sentence', got {pacing!r}")
     japanese = doc.language == "ja"
-    tight_ja = japanese and pacing == "tight"
+    tight = pacing == "tight"
 
     # Consecutive spans of one Whisper segment form that segment's unit list.
     segment_units: list[tuple[int, list[Unit]]] = []
@@ -345,7 +406,21 @@ def regroup_whisper_transcription(doc: AsrDocument, pacing: Pacing = "tight") ->
         if stream:
             prev = stream[-1][0]
             first, start, end = units[0]
-            if sentence_end(prev, japanese) or whisper_pause_seals(stream, units, tight_ja):
+            if tight:
+                span_gap = start - stream[-1][2]
+                vad_gap = _max_vad_silence_gap(doc.vad_map, stream[-1][2], start)
+                merged_dur = units[-1][2] - stream[0][1]
+                merged_len = whisper_length("".join(u[0] for u in (*stream, *units)), japanese)
+                seal = (
+                    sentence_end(prev, japanese)
+                    or (japanese and _ends_ellipsis(prev))
+                    or max(span_gap, vad_gap) >= TIGHT_SEGMENT_SEAL_GAP_MS
+                    or merged_dur > TIGHT_MAX_MERGE_MS
+                    or merged_len > (36 if japanese else 72)
+                )
+            else:
+                seal = sentence_end(prev, japanese) or whisper_pause_seals(stream, units, False)
+            if seal:
                 streams.append(stream)
                 stream = []
             elif (
@@ -371,10 +446,13 @@ def regroup_whisper_transcription(doc: AsrDocument, pacing: Pacing = "tight") ->
     output: list[list] = []  # [text, start, end, raw_start, raw_end]
     prev_raw_end = 0
     for text, raw_start, raw_end in filter_whisper_hallucinations(
-        merge_whisper_fragments(cues, japanese, pacing)
+        _merge_whisper_fragments(cues, japanese, pacing, doc.vad_map)
     ):
         start = max(start_bounds[raw_start], raw_start - PADDING_MS)
         end = min(end_bounds[raw_end], raw_end + PADDING_MS)
+        if tight and raw_end - raw_start <= TIGHT_HARD_MAX_MS:
+            start = max(start, raw_end - TIGHT_HARD_MAX_MS)
+            end = min(end, start + TIGHT_HARD_MAX_MS)
         if japanese:
             speech = text.lstrip(JA_CLOSING_PUNCTUATION).lstrip()
             if speech != text and output:
