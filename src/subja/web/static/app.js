@@ -279,7 +279,6 @@ function showView(view) {
     syncStreams();
     refreshJobs();
   } else {
-    closeStreams();
     engine.resize();
   }
 }
@@ -287,7 +286,17 @@ function showView(view) {
 let directory = '';
 let fileRequest = 0;
 let currentEntries = [];
+const diskStageByPath = new Map();
 let showWorkDirs = readPref(SHOW_WORK_DIRS_KEY) === '1';
+
+function normalizeTargetPath(path) {
+  return String(path || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(part => part && part !== '.')
+    .join('/');
+}
 
 function renderFileList() {
   const entries = showWorkDirs ? currentEntries : currentEntries.filter(entry => entry.kind !== 'work_dir');
@@ -319,6 +328,11 @@ async function browse(path = directory) {
     }
     crumbs.lastElementChild.setAttribute('aria-current', 'page');
     currentEntries = data.entries;
+    for (const entry of currentEntries) {
+      if (entry.kind === 'video' || entry.kind === 'srt') {
+        diskStageByPath.set(normalizeTargetPath(entry.path), entry.disk_stage ?? 'none');
+      }
+    }
     renderFileList();
     updateCleanControls();
   } catch (error) {
@@ -330,6 +344,9 @@ function fillRunField(fieldName, path) {
   showView('jobs');
   const input = runForm.elements.namedItem(fieldName);
   input.value = path;
+  if (fieldName === 'input_path') runForm.elements.namedItem('from_srt').value = '';
+  else if (fieldName === 'from_srt') runForm.elements.namedItem('input_path').value = '';
+  updateRunFormState();
   input.focus();
 }
 
@@ -344,6 +361,8 @@ function fileRow(entry) {
   };
   const [iconName, description] = kinds[entry.kind];
   const fillField = { video: 'input_path', srt: 'from_srt', json: 'glossary_path' }[entry.kind];
+  const isMedia = entry.kind === 'video' || entry.kind === 'srt';
+  const mediaState = isMedia ? deriveMediaState(entry.path, entry.disk_stage) : null;
   const row = node('li', undefined, 'file-row');
   row.dataset.kind = entry.kind;
   row.dataset.path = entry.path;
@@ -368,6 +387,12 @@ function fileRow(entry) {
     dot.setAttribute('aria-label', '已有缓存');
     nameLine.append(dot);
   }
+  if (mediaState && mediaState.code !== 'none') {
+    const stateBadge = node('span', mediaState.label, 'file-state-badge');
+    stateBadge.dataset.tone = mediaState.tone;
+    stateBadge.title = '当前状态：' + mediaState.label;
+    nameLine.append(stateBadge);
+  }
   textBox.append(nameLine, node('small', description, 'file-meta'));
   entryNode.append(textBox);
   row.append(entryNode);
@@ -384,9 +409,13 @@ function fileRow(entry) {
     actionsWrap.append(browseBtn);
   }
   if (fillField) {
-    const label = entry.kind === 'json' ? '设为术语表' : '加入任务';
+    const locked = Boolean(isMedia && mediaState?.active);
+    const label = entry.kind === 'json' ? '设为术语表' : (locked ? '处理中' : '加入任务');
     const jobBtn = button(label, () => fillRunField(fillField, entry.path), 'file-text-btn');
-    jobBtn.title = label + '：' + entry.name;
+    jobBtn.disabled = locked;
+    jobBtn.title = locked ?
+      mediaState.label + '，请等待当前任务完成或取消' :
+      label + '：' + entry.name;
     actionsWrap.append(jobBtn);
   }
   if (actionsWrap.childElementCount === 1) actionsWrap.classList.add('is-single');
@@ -491,11 +520,16 @@ function updateControls() {
   byId('refresh-workspace').disabled = busy || !workspace;
   byId('export-subtitles').disabled = busy || !ready || dirty;
   updateCleanControls();
-  const canBurn = Boolean(burnVideo());
+  const burnTarget = burnVideo();
+  const burnState = burnTarget ? deriveMediaState(burnTarget) : null;
+  const burnLocked = Boolean(burnState?.active);
+  const canBurn = Boolean(burnTarget) && !burnLocked;
   byId('open-burn').disabled = busy || !canBurn;
   byId('burn-fields').disabled = byId('burn-submit').disabled = busy || !canBurn;
-  byId('burn-hint').textContent = canBurn ? '将使用当前工作区已生成的 ASS 字幕进行压制。' :
-    '此工作区没有关联视频文件，无法压制硬字幕。';
+  byId('burn-hint').textContent = burnLocked ?
+    '该视频正在处理中，请等待当前任务完成或取消后再压制。' :
+    burnTarget ? '将使用当前工作区已生成的 ASS 字幕进行压制。' :
+      '此工作区没有关联视频文件，无法压制硬字幕。';
   byId('save-edits').disabled = byId('discard-edits').disabled = busy || !dirty;
   byId('dirty-count').textContent = dirtyEdits.size;
   byId('save-bar').hidden = !dirty;
@@ -932,7 +966,7 @@ async function confirmCleanup() {
     if (workspace && (!batch || deletedDirectories.includes(workspace.work_dir))) {
       await refreshCleanedWorkspace(deletedDirectories);
     }
-    await filesRefresh;
+    await Promise.all([filesRefresh, refreshJobs({ force: true })]);
   }));
 }
 
@@ -1159,7 +1193,6 @@ function switchBackend() {
   }
 }
 
-const jobStates = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', cancelled: '已取消' };
 const stageOrder = Object.keys(stages);
 const jobs = new Map();
 const jobRows = new Map();
@@ -1168,8 +1201,108 @@ const cancellingJobs = new Set();
 let jobPoll;
 let jobsRequest;
 let pageActive = true;
+let submittingRun = false;
+let lastJobsStateSignature = '';
 const isActive = job => job.status === 'queued' || job.status === 'running';
 const jobUrl = job => '/api/jobs/' + encodeURIComponent(job.job_id);
+
+function workspaceMediaRelPath() {
+  if (!workspace) return '';
+  const target = workspace.target_path;
+  if (videoPath.test(target) || /\.srt$/i.test(target)) return normalizeTargetPath(target);
+  const input = workspace.manifest?.input?.path || target.replace(/\.work$/, '');
+  return normalizeTargetPath(input);
+}
+
+function workspaceDiskStage(normPath) {
+  if (!workspace || !normPath || workspaceMediaRelPath() !== normPath) return null;
+  if ((workspace.outputs || []).some(item => item.endsWith('.subja.mp4'))) return 'burned';
+  if (workspace.layers?.l3_translate?.complete || workspace.layers?.l4_render?.complete) return 'translated';
+  return 'none';
+}
+
+function findJobForTarget(normPath) {
+  if (!normPath) return null;
+  for (const job of jobs.values()) {
+    if (normalizeTargetPath(job.target) === normPath) return job;
+  }
+  return null;
+}
+
+function deriveMediaState(path, diskStageOverride) {
+  const normPath = normalizeTargetPath(path);
+  const job = findJobForTarget(normPath);
+  if (job) {
+    if (job.status === 'queued') {
+      return { code: 'queued', label: '排队中', tone: 'active', active: true, completed: false, job };
+    }
+    if (job.status === 'running') {
+      if (job.kind === 'burn') {
+        return { code: 'burning', label: '压制中', tone: 'active', active: true, completed: false, job };
+      }
+      return { code: 'translating', label: '翻译中', tone: 'active', active: true, completed: false, job };
+    }
+    if (job.status === 'failed') {
+      return { code: 'failed', label: '失败', tone: 'bad', active: false, completed: false, job };
+    }
+    if (job.status === 'cancelled') {
+      return { code: 'cancelled', label: '已取消', tone: 'muted', active: false, completed: false, job };
+    }
+    if (job.status === 'completed') {
+      if (job.kind === 'burn' || Boolean(job.result?.burned_video)) {
+        return { code: 'burned', label: '已压制', tone: 'good', active: false, completed: true, job };
+      }
+      return { code: 'translated', label: '已翻译', tone: 'good', active: false, completed: true, job };
+    }
+  }
+  const disk = diskStageOverride ?? diskStageByPath.get(normPath) ?? workspaceDiskStage(normPath) ?? 'none';
+  if (disk === 'burned') {
+    return { code: 'burned', label: '已压制', tone: 'good', active: false, completed: true, job: null };
+  }
+  if (disk === 'translated') {
+    return { code: 'translated', label: '已翻译', tone: 'good', active: false, completed: true, job: null };
+  }
+  return { code: 'none', label: '未开始', tone: 'none', active: false, completed: false, job: null };
+}
+
+function selectedRunTarget() {
+  const inputPath = runForm.elements.namedItem('input_path').value.trim();
+  const fromSrt = runForm.elements.namedItem('from_srt').value.trim();
+  return normalizeTargetPath(inputPath || fromSrt);
+}
+
+function updateRunFormState() {
+  const submit = byId('run-submit');
+  const notice = byId('run-target-notice');
+  const target = selectedRunTarget();
+  const state = target ? deriveMediaState(target) : null;
+  const locked = Boolean(state?.active);
+  submit.disabled = submittingRun || locked;
+  if (locked) {
+    notice.textContent = '该视频正在处理中，请等待完成或取消';
+    notice.hidden = false;
+  } else {
+    notice.textContent = '';
+    notice.hidden = true;
+  }
+}
+
+function jobsStateSignature() {
+  return [...jobs.values()]
+    .map(job => normalizeTargetPath(job.target) + ':' + job.kind + ':' + job.status + ':' + (job.result?.burned_video ? 1 : 0))
+    .sort()
+    .join('|');
+}
+
+function syncMediaStates() {
+  const signature = jobsStateSignature();
+  if (signature !== lastJobsStateSignature) {
+    lastJobsStateSignature = signature;
+    renderFileList();
+  }
+  updateRunFormState();
+  updateControls();
+}
 
 function closeStream(id) {
   jobStreams.get(id)?.close();
@@ -1180,8 +1313,16 @@ function closeStreams() {
   for (const id of jobStreams.keys()) closeStream(id);
 }
 
+function removeJobLocal(id) {
+  closeStream(id);
+  cancellingJobs.delete(id);
+  jobs.delete(id);
+  jobRows.get(id)?.remove();
+  jobRows.delete(id);
+}
+
 function syncStreams() {
-  if (!pageActive || currentView !== 'jobs') return;
+  if (!pageActive) return;
   for (const job of jobs.values()) {
     const id = job.job_id;
     if (!isActive(job) || jobStreams.has(id)) continue;
@@ -1240,13 +1381,32 @@ function localizeJobMessage(text) {
   return raw;
 }
 
+function jobDisplayState(job) {
+  if (job.status === 'queued') return ['排队中', 'active'];
+  if (job.status === 'running') return [job.kind === 'burn' ? '压制中' : '翻译中', 'active'];
+  if (job.status === 'completed') {
+    return [job.kind === 'burn' || job.result?.burned_video ? '已压制' : '已翻译', 'good'];
+  }
+  if (job.status === 'failed') return ['失败', 'bad'];
+  if (job.status === 'cancelled') return ['已取消', 'muted'];
+  return [job.status, 'muted'];
+}
+
 function jobRow(job) {
   const row = node('li', undefined, 'job-card');
   const title = node('div', undefined, 'job-title');
-  const state = node('span', jobStates[job.status] ?? job.status, 'job-state');
-  if (job.status === 'completed') state.dataset.tone = 'good';
-  if (job.status === 'failed') state.dataset.tone = 'bad';
-  title.append(node('strong', job.target), state);
+  const [stateLabel, stateTone] = jobDisplayState(job);
+  const state = node('span', stateLabel, 'job-state');
+  if (stateTone !== 'active') state.dataset.tone = stateTone;
+  const titleRight = node('div', undefined, 'job-title-right');
+  titleRight.append(state);
+  if (job.status === 'failed' || job.status === 'cancelled') {
+    const dismissBtn = button('×', action(() => dismissJob(job)), 'job-dismiss-btn');
+    dismissBtn.setAttribute('aria-label', '清除记录');
+    dismissBtn.title = '清除此状态记录';
+    titleRight.append(dismissBtn);
+  }
+  title.append(node('strong', job.target), titleRight);
   row.append(title);
 
   const meta = node('div', undefined, 'job-meta');
@@ -1321,6 +1481,12 @@ function drawJob(job) {
 
 function updateJob(job) {
   const id = job.job_id;
+  const normTarget = normalizeTargetPath(job.target);
+  for (const [otherId, otherJob] of [...jobs.entries()]) {
+    if (otherId !== id && normalizeTargetPath(otherJob.target) === normTarget) {
+      removeJobLocal(otherId);
+    }
+  }
   const previous = jobs.get(id);
   if (previous) {
     if (!isActive(previous) || (previous.status === 'running' && job.status === 'queued')) return;
@@ -1338,6 +1504,7 @@ function updateJob(job) {
   }
   drawJob(job);
   updateJobCount();
+  syncMediaStates();
 }
 
 function updateJobCount() {
@@ -1355,8 +1522,14 @@ function updateJobCount() {
   status.hidden = list.length > 0;
 }
 
-async function refreshJobs() {
-  if (!pageActive || jobsRequest) return;
+async function refreshJobs({ force = false } = {}) {
+  if (!pageActive) return;
+  if (force) {
+    jobsRequest?.abort();
+    jobsRequest = null;
+  } else if (jobsRequest) {
+    return;
+  }
   const request = new AbortController();
   jobsRequest = request;
   const previousIds = [...jobs.keys()];
@@ -1366,14 +1539,11 @@ async function refreshJobs() {
     const ids = new Set(list.map(job => job.job_id));
     for (const id of previousIds) {
       if (ids.has(id)) continue;
-      closeStream(id);
-      cancellingJobs.delete(id);
-      jobs.delete(id);
-      jobRows.get(id)?.remove();
-      jobRows.delete(id);
+      removeJobLocal(id);
     }
     for (const job of list.reverse()) updateJob(job);
     updateJobCount();
+    syncMediaStates();
     syncStreams();
   } catch (error) {
     if (!request.signal.aborted) {
@@ -1383,6 +1553,18 @@ async function refreshJobs() {
   } finally {
     if (jobsRequest === request) jobsRequest = null;
   }
+}
+
+async function dismissJob(job) {
+  try {
+    await api(jobUrl(job), { method: 'DELETE' });
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  removeJobLocal(job.job_id);
+  updateJobCount();
+  syncMediaStates();
+  await browse();
 }
 
 async function cancelJob(job) {
@@ -1400,12 +1582,41 @@ async function cancelJob(job) {
   }
 }
 
+let rerunResolver = null;
+function closeRerunDialog(confirmed) {
+  const dialog = byId('rerun-dialog');
+  if (dialog.open) dialog.close(confirmed ? 'confirm' : 'cancel');
+}
+
+function confirmRerun(target, state) {
+  const dialog = byId('rerun-dialog');
+  byId('rerun-message').textContent = state.code === 'burned' ?
+    '该视频已完成翻译并压制，确定要重新运行吗？' :
+    '该视频已完成翻译，确定要重新运行吗？';
+  byId('rerun-target').textContent = target;
+  if (rerunResolver) {
+    const prev = rerunResolver;
+    rerunResolver = null;
+    prev(false);
+  }
+  return new Promise(resolve => {
+    rerunResolver = resolve;
+    dialog.showModal();
+    byId('confirm-rerun').focus();
+  });
+}
+
 async function submitJob(kind, body) {
-  const result = await api('/api/jobs/' + kind, { method: 'POST', body });
-  updateJob(result);
-  showView('jobs');
-  syncStreams();
-  notify('任务已加入队列。');
+  try {
+    const result = await api('/api/jobs/' + kind, { method: 'POST', body });
+    updateJob(result);
+    showView('jobs');
+    syncStreams();
+    notify('任务已加入队列。');
+  } catch (error) {
+    if (error.status === 409) void refreshJobs({ force: true });
+    throw error;
+  }
 }
 
 async function submitRun() {
@@ -1425,18 +1636,30 @@ async function submitRun() {
   }
   clearModelError();
   if (!body.input_path && !body.from_srt) throw new Error('请选择视频或导入 SRT。');
-  const submit = byId('run-submit');
-  submit.disabled = true;
+  const target = normalizeTargetPath(body.input_path || body.from_srt);
+  const state = deriveMediaState(target);
+  if (state.active) {
+    updateRunFormState();
+    throw new Error('该视频正在处理中，请等待完成或取消');
+  }
+  if (state.completed && !(await confirmRerun(target, state))) return;
+  submittingRun = true;
+  updateRunFormState();
   try {
     await submitJob('run', body);
   } finally {
-    submit.disabled = false;
+    submittingRun = false;
+    updateRunFormState();
   }
 }
 
 async function submitBurn() {
   const video = burnVideo();
   if (!video) return;
+  if (deriveMediaState(video).active) {
+    updateControls();
+    throw new Error('该视频正在处理中，请等待当前任务完成或取消');
+  }
   const body = { video_path: video, ...values(burnForm, ['crf', 'preset', 'out_path']) };
   await workspaceAction(async () => {
     await submitJob('burn', body);
@@ -1563,7 +1786,19 @@ byId('copy-whisper-cmd').addEventListener('click', () => {
 
 // Jobs & backend controls
 byId('refresh-models').addEventListener('click', () => loadModels({ autoFillIfEmpty: true }));
-byId('refresh-jobs').addEventListener('click', refreshJobs);
+byId('refresh-jobs').addEventListener('click', () => refreshJobs({ force: true }));
+byId('cancel-rerun').addEventListener('click', () => closeRerunDialog(false));
+byId('confirm-rerun').addEventListener('click', () => closeRerunDialog(true));
+byId('rerun-dialog').addEventListener('close', () => {
+  const resolve = rerunResolver;
+  rerunResolver = null;
+  if (resolve) resolve(byId('rerun-dialog').returnValue === 'confirm');
+});
+for (const fieldName of ['input_path', 'from_srt']) {
+  const field = runForm.elements.namedItem(fieldName);
+  field.addEventListener('input', updateRunFormState);
+  field.addEventListener('change', updateRunFormState);
+}
 runForm.elements.namedItem('backend').addEventListener('change', switchBackend);
 runForm.elements.namedItem('ollama_url').addEventListener('change', () => loadModels());
 runForm.elements.namedItem('openai_base_url').addEventListener('change', loadDoctor);
@@ -1690,4 +1925,5 @@ loadModels();
 loadDoctor();
 startQueue();
 syncPreviewPills();
+updateRunFormState();
 updateControls();

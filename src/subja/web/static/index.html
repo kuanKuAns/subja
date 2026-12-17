@@ -374,6 +374,7 @@
                 </details>
               </div>
               <footer class="form-footer">
+                <p id="run-target-notice" class="form-footer-notice" role="status" hidden></p>
                 <button id="run-submit" class="btn-primary" type="submit">加入翻译队列</button>
               </footer>
             </form>
@@ -507,6 +508,27 @@ export LLAMA_ARG_CACHE_RAM=0</pre>
     <footer class="dialog-footer">
       <form method="dialog"><button id="cancel-clean" type="submit" class="btn-ghost">关闭</button></form>
       <button id="confirm-clean" class="btn-danger" type="button" disabled>确认清理</button>
+    </footer>
+  </dialog>
+
+  <dialog id="rerun-dialog" class="modal-dialog confirm-dialog" aria-labelledby="rerun-heading">
+    <header class="dialog-header">
+      <h2 id="rerun-heading" class="panel-title">确认重新运行翻译</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </form>
+    </header>
+    <div class="dialog-body">
+      <p id="rerun-message" class="dialog-status">该视频已完成翻译，确定要重新运行吗？</p>
+      <p id="rerun-target" class="confirm-target mono"></p>
+    </div>
+    <footer class="dialog-footer">
+      <button type="button" id="cancel-rerun" class="btn-ghost">取消</button>
+      <button type="button" id="confirm-rerun" class="btn-primary">确定</button>
     </footer>
   </dialog>
 

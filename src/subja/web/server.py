@@ -25,7 +25,7 @@ from subja import __version__, config, pipeline
 from subja.cache import LAYER_ORDER, CacheError, WorkDir, WorkDirLockError, resolve_work_dir
 from subja.schema import read_json_file
 
-from .jobs import JobManager
+from .jobs import JobConflictError, JobManager
 from .schemas import (
     BurnJobRequest, CancelRequest, CleanDirectoryCachesRequest, CleanRequest, PreviewRequest, RenderRequest,
     RunJobRequest, UpdateTranslationsRequest,
@@ -139,6 +139,7 @@ def create_app(
     @app.exception_handler(PathSecurityError)
     @app.exception_handler(FileNotFoundError)
     @app.exception_handler(WorkDirLockError)
+    @app.exception_handler(JobConflictError)
     @app.exception_handler(CacheError)
     @app.exception_handler(config.ConfigError)
     @app.exception_handler(pipeline.PipelineError)
@@ -149,7 +150,7 @@ def create_app(
             status = 403
         elif isinstance(exc, FileNotFoundError):
             status = 404
-        elif isinstance(exc, WorkDirLockError):
+        elif isinstance(exc, (WorkDirLockError, JobConflictError)):
             status = 409
         return JSONResponse({"detail": _public_text(str(exc))}, status_code=status)
 
@@ -199,6 +200,51 @@ def create_app(
     def recorded_path(raw: str) -> Path:
         path = Path(raw)
         return path if path.is_absolute() else jail.root / path
+
+    def disk_stage(media_path: Path, *, is_video: bool) -> str:
+        if is_video:
+            burned = media_path.parent / f"{media_path.stem}.subja.mp4"
+            try:
+                if (not burned.is_symlink() and listed_path(burned) == burned
+                        and stat.S_ISREG(burned.lstat().st_mode)):
+                    return "burned"
+            except OSError:
+                pass
+        work_path = listed_path(resolve_work_dir(media_path))
+        if work_path is not None and work_path != jail.root and work_path.is_dir():
+            work = WorkDir(work_path)
+            try:
+                manifest = json_object(work.manifest_path)
+            except (ValueError, OSError):
+                manifest = None
+            if isinstance(manifest, dict) and isinstance(layers := manifest.get("layers"), dict):
+                for layer_name, artifact in (("l3_translate", work.translated_path),
+                                             ("l4_render", work.render_manifest_path)):
+                    entry = layers.get(layer_name)
+                    if isinstance(entry, dict) and (art := listed_path(artifact)) is not None and art.is_file():
+                        return "translated"
+        return "none"
+
+    def work_target_candidates(work: WorkDir, manifest: dict | None, target: Path | None = None) -> list[str]:
+        candidates: list[str] = []
+
+        def add_path(path: Path | None) -> None:
+            if path is None or path == work.root:
+                return
+            resolved = listed_path(path)
+            if resolved is not None and resolved != jail.root:
+                rel = jail.to_rel(resolved)
+                if rel not in candidates:
+                    candidates.append(rel)
+
+        add_path(target)
+        info = input_info(manifest) if isinstance(manifest, dict) else {}
+        for key in ("path", "srt_path"):
+            if isinstance(raw := info.get(key), str) and raw.strip():
+                add_path(recorded_path(raw))
+        if work.root.name.endswith(".work"):
+            add_path(work.root.with_name(work.root.name.removesuffix(".work")))
+        return candidates
 
     def public_input(raw: dict) -> dict:
         result = _public_data(raw)
@@ -385,9 +431,12 @@ def create_app(
                 if work == jail.root:
                     work = None
                 item.update(kind="video", has_work_dir=work is not None and work.is_dir(),
-                            work_dir=jail.to_rel(work) if work is not None else None)
+                            work_dir=jail.to_rel(work) if work is not None else None,
+                            disk_stage=disk_stage(resolved, is_video=True))
             elif resolved.is_file() and suffix in {".srt", ".ass", ".json"}:
                 item["kind"] = suffix[1:]
+                if suffix == ".srt":
+                    item["disk_stage"] = disk_stage(resolved, is_video=False)
             else:
                 continue
             entries.append(item)
@@ -420,10 +469,17 @@ def create_app(
         items = [item for _, item in candidates]
         deleted = []
         skipped_locked = []
+        cleaned_targets: list[str] = []
         if not payload.dry_run:
             for resolved, item in candidates:
-                if not cleanable_work(WorkDir(resolved)):
+                work = WorkDir(resolved)
+                if not cleanable_work(work):
                     continue
+                try:
+                    manifest = json_object(work.manifest_path)
+                except (ValueError, OSError):
+                    manifest = None
+                target_candidates = work_target_candidates(work, manifest)
                 try:
                     pipeline.clean_work_dir(resolved, layer="all", all=True, dry_run=False, yes=True)
                 except WorkDirLockError as exc:
@@ -431,6 +487,9 @@ def create_app(
                                            "reason": _public_text(str(exc))})
                 else:
                     deleted.append(item)
+                    cleaned_targets.extend(target_candidates)
+            if cleaned_targets:
+                app.state.job_manager.clear_terminal_targets(cleaned_targets)
 
         totals = items if payload.dry_run else deleted
         return _public_data(redact_data({
@@ -520,10 +579,17 @@ def create_app(
         if not payload.dry_run and not payload.confirm:
             raise HTTPException(400, "Confirm the cleanup before deleting files.")
         check_work(work)
+        try:
+            manifest = json_object(work.manifest_path)
+        except (ValueError, OSError):
+            manifest = None
+        target_candidates = work_target_candidates(work, manifest, target=target)
         paths = pipeline.clean_work_dir(target, layer=payload.layer, all=payload.all,
                                         dry_run=payload.dry_run, yes=payload.confirm)
         for path in paths:
             jail.checked(path)
+        if not payload.dry_run and paths and (payload.all or payload.layer in {"all", "l1", "l2", "l3", "l4"}):
+            app.state.job_manager.clear_terminal_targets(target_candidates)
         return redact_data({"paths": [path.relative_to(jail.root).as_posix() for path in paths],
                             "dry_run": payload.dry_run})
 
@@ -616,6 +682,11 @@ def create_app(
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, _payload: CancelRequest | None = None):
         return require_job(app.state.job_manager.cancel(job_id))
+
+    @app.delete("/api/jobs/{job_id}")
+    def delete_job(job_id: str):
+        snapshot = require_job(app.state.job_manager.delete_job(job_id))
+        return redact_data({"deleted": True, "job_id": snapshot["job_id"], "target": snapshot["target"]})
 
     @app.get("/api/jobs/{job_id}/events")
     def job_events(job_id: str):

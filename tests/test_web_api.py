@@ -4,6 +4,7 @@ import errno
 import os
 import socket
 from contextlib import ExitStack
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -19,6 +20,7 @@ from subja.cache import LAYER_ORDER, WorkDir, atomic_write_json, sha256_file
 from subja.core.render import parse_srt
 from subja.schema import TranslatedUnit, TranslatedUnitsDocument, read_json_file
 from subja.web import create_app, run_web_server
+from subja.web.jobs import JobManager
 from subja.web.schemas import UpdateTranslationsRequest
 from subja.web.server import resolve_bind_port
 
@@ -221,11 +223,14 @@ def test_files_and_workspace_are_read_only(tmp_path, workspace):
         assert result["path"] == "." and str(tmp_path) not in response.text
         entries = {entry["name"]: entry for entry in result["entries"]}
         assert entries[video.name] == {"name": video.name, "path": video.name, "kind": "video",
-                                       "work_dir": work.root.name, "has_work_dir": True}
+                                       "work_dir": work.root.name, "has_work_dir": True, "disk_stage": "burned"}
         assert entries[work.root.name]["kind"] == "work_dir"
         assert entries["sub"]["kind"] == "directory"
         listing = client.get("/api/files", params={"path": "sub"}).json()
         assert {entry["path"] for entry in listing["entries"]} == {"sub/other.mkv", "sub/captions.srt", "sub/notes.json"}
+        sub_entries = {entry["name"]: entry for entry in listing["entries"]}
+        assert sub_entries["other.mkv"]["disk_stage"] == "none"
+        assert sub_entries["captions.srt"]["disk_stage"] == "none"
         info = client.get("/api/workspace", params={"path": work.root.name})
         data = info.json()
         assert data["exists"] and data["manifest"]["input"] == {"path": video.name, "srt_path": "checked.srt"}
@@ -449,3 +454,221 @@ def test_strict_requests(tmp_path, route, body):
     app = create_app(root=tmp_path)
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         assert client.post(route, json=body).status_code == 422
+
+
+def _wait_for_job_status(client, job_id, statuses, *, attempts=80):
+    import time
+
+    for _ in range(attempts):
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in statuses:
+            return job
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_id} did not reach {statuses}")
+
+
+def test_job_single_slot_conflict_and_terminal_overwrite(tmp_path, monkeypatch):
+    for name in ("clip.mp4", "other.mp4", "clip.ass"):
+        (tmp_path / name).touch()
+    started = Event()
+    release = Event()
+    fail_next = {"flag": False}
+
+    def run(input_path, *, from_srt, **kwargs):
+        source = input_path or from_srt
+        if source.name == "clip.mp4" and not fail_next["flag"]:
+            started.set()
+            assert release.wait(5)
+        if fail_next["flag"]:
+            raise RuntimeError("synthetic failure")
+        return pipeline.PipelineResult(source.with_suffix(source.suffix + ".work"), {})
+
+    def burn(video, **kwargs):
+        return video.with_suffix(".subja.mp4")
+
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
+    monkeypatch.setattr(pipeline, "burn_pipeline", burn)
+    with TestClient(create_app(root=tmp_path), base_url="http://127.0.0.1:8765") as client:
+        first_run = client.post("/api/jobs/run", json={"input_path": "clip.mp4"})
+        assert first_run.status_code == 202
+        first_id = first_run.json()["job_id"]
+        assert started.wait(5)
+
+        queued_other = client.post("/api/jobs/run", json={"input_path": "other.mp4"})
+        assert queued_other.status_code == 202
+        other_id = queued_other.json()["job_id"]
+
+        try:
+            for route, payload in (
+                ("/api/jobs/run", {"input_path": "clip.mp4"}),
+                ("/api/jobs/run", {"input_path": "./clip.mp4"}),
+                ("/api/jobs/burn", {"video_path": "clip.mp4", "ass_path": "clip.ass"}),
+                ("/api/jobs/run", {"input_path": "other.mp4"}),
+                ("/api/jobs/burn", {"video_path": "other.mp4", "ass_path": "clip.ass"}),
+            ):
+                conflict = client.post(route, json=payload)
+                assert conflict.status_code == 409
+                assert conflict.json()["detail"]
+
+            cancel_other = client.post(f"/api/jobs/{other_id}/cancel")
+            assert cancel_other.status_code == 200
+            assert cancel_other.json()["status"] == "cancelled"
+        finally:
+            release.set()
+
+        assert _wait_for_job_status(client, first_id, {"completed"})["status"] == "completed"
+
+        # Completed slot overwritten by burn
+        burn_resp = client.post("/api/jobs/burn", json={"video_path": "clip.mp4", "ass_path": "clip.ass"})
+        assert burn_resp.status_code == 202
+        burn_id = burn_resp.json()["job_id"]
+        assert burn_id != first_id
+        assert _wait_for_job_status(client, burn_id, {"completed"})["kind"] == "burn"
+        clip_jobs = [job for job in client.get("/api/jobs").json() if job["target"] == "clip.mp4"]
+        assert [job["job_id"] for job in clip_jobs] == [burn_id]
+
+        # Completed burn slot overwritten by failed run
+        fail_next["flag"] = True
+        failed_resp = client.post("/api/jobs/run", json={"input_path": "clip.mp4"})
+        assert failed_resp.status_code == 202
+        failed_id = failed_resp.json()["job_id"]
+        assert _wait_for_job_status(client, failed_id, {"failed"})["status"] == "failed"
+        clip_jobs = [job for job in client.get("/api/jobs").json() if job["target"] == "clip.mp4"]
+        assert [job["job_id"] for job in clip_jobs] == [failed_id]
+
+        # Failed slot overwritten by successful run
+        fail_next["flag"] = False
+        started.clear()
+        rerun_resp = client.post("/api/jobs/run", json={"input_path": "clip.mp4"})
+        assert rerun_resp.status_code == 202
+        rerun_id = rerun_resp.json()["job_id"]
+        assert _wait_for_job_status(client, rerun_id, {"completed"})["status"] == "completed"
+        assert [job["job_id"] for job in client.get("/api/jobs").json() if job["target"] == "clip.mp4"] == [rerun_id]
+
+        # Cancelled slot overwritten cleanly
+        cancelled = client.post("/api/jobs/run", json={"input_path": "other.mp4"})
+        assert cancelled.status_code == 202
+        new_other_id = cancelled.json()["job_id"]
+        assert _wait_for_job_status(client, new_other_id, {"completed"})["status"] == "completed"
+        assert [job["job_id"] for job in client.get("/api/jobs").json() if job["target"] == "other.mp4"] == [new_other_id]
+
+
+def test_delete_job_terminal_active_missing_and_cross_site(tmp_path, monkeypatch):
+    for name in ("active.mp4", "queued.mp4", "done.mp4"):
+        (tmp_path / name).touch()
+    started = Event()
+    release = Event()
+
+    def run(input_path, **kwargs):
+        if input_path.name == "active.mp4":
+            started.set()
+            assert release.wait(5)
+        return pipeline.PipelineResult(input_path.with_suffix(".mp4.work"), {})
+
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
+    with TestClient(create_app(root=tmp_path), base_url="http://127.0.0.1:8765") as client:
+        assert client.delete("/api/jobs/missing").status_code == 404
+
+        done_id = client.post("/api/jobs/run", json={"input_path": "done.mp4"}).json()["job_id"]
+        assert _wait_for_job_status(client, done_id, {"completed"})["status"] == "completed"
+
+        active_id = client.post("/api/jobs/run", json={"input_path": "active.mp4"}).json()["job_id"]
+        assert started.wait(5)
+        queued_id = client.post("/api/jobs/run", json={"input_path": "queued.mp4"}).json()["job_id"]
+
+        try:
+            assert client.delete(f"/api/jobs/{active_id}").status_code == 409
+            assert client.delete(f"/api/jobs/{queued_id}").status_code == 409
+            for headers in ({"Origin": "http://evil.com"}, {"Sec-Fetch-Site": "cross-site"}):
+                assert client.delete(f"/api/jobs/{done_id}", headers=headers).status_code == 403
+
+            assert client.post(f"/api/jobs/{queued_id}/cancel").status_code == 200
+            deleted_q = client.delete(f"/api/jobs/{queued_id}")
+            assert deleted_q.status_code == 200
+            assert deleted_q.json() == {"deleted": True, "job_id": queued_id, "target": "queued.mp4"}
+            assert client.get(f"/api/jobs/{queued_id}").status_code == 404
+
+            deleted_d = client.delete(f"/api/jobs/{done_id}")
+            assert deleted_d.status_code == 200
+            assert deleted_d.json() == {"deleted": True, "job_id": done_id, "target": "done.mp4"}
+        finally:
+            release.set()
+
+        _wait_for_job_status(client, active_id, {"completed"})
+        assert [job["job_id"] for job in client.get("/api/jobs").json()] == [active_id]
+        assert client.delete(f"/api/jobs/{active_id}").status_code == 200
+        assert client.get("/api/jobs").json() == []
+
+
+def test_files_reports_disk_stage_none_translated_and_burned(tmp_path):
+    outside = tmp_path.parent / "outside_burned.subja.mp4"
+    outside.write_bytes(b"outside")
+    for name in ("plain.mp4", "plain.srt", "translated.mp4", "sub.srt", "burned.mp4", "burned.subja.mp4", "symlink.mp4"):
+        (tmp_path / name).touch()
+    (tmp_path / "symlink.subja.mp4").symlink_to(outside)
+
+    for target_name in ("translated.mp4", "sub.srt"):
+        work = WorkDir(tmp_path / f"{target_name}.work")
+        with work.lock():
+            work.ensure_layout()
+            atomic_write_json(work.translated_path, {"units": []})
+            work.record_layer_state("l3_translate", binding_hash="h", artifact_path=work.translated_path)
+        work.lock_path.unlink(missing_ok=True)
+        work.root.with_name(f".{work.root.name}.subja.lock").unlink(missing_ok=True)
+
+    before = set(tmp_path.rglob("*"))
+    with TestClient(create_app(root=tmp_path), base_url="http://127.0.0.1:8765") as client:
+        entries = {entry["name"]: entry for entry in client.get("/api/files").json()["entries"]}
+        assert entries["plain.mp4"]["disk_stage"] == "none"
+        assert entries["plain.srt"]["disk_stage"] == "none"
+        assert entries["translated.mp4"]["disk_stage"] == "translated"
+        assert entries["translated.mp4"]["has_work_dir"] is True
+        assert entries["sub.srt"]["disk_stage"] == "translated"
+        assert entries["burned.mp4"]["disk_stage"] == "burned"
+        assert entries["symlink.mp4"]["disk_stage"] == "none"
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_clean_cache_clears_terminal_jobs_without_touching_active_jobs(tmp_path, monkeypatch):
+    for name in ("alpha.mp4", "beta.mp4", "running.mp4"):
+        (tmp_path / name).touch()
+        work = WorkDir(tmp_path / f"{name}.work")
+        work.ensure_layout()
+        manifest = work.read_manifest()
+        manifest["input"] = {"path": str(tmp_path / name)}
+        work.write_manifest(manifest)
+
+    started = Event()
+    release = Event()
+
+    def run(input_path, **kwargs):
+        if input_path.name == "running.mp4":
+            started.set()
+            assert release.wait(5)
+        return pipeline.PipelineResult(input_path.with_suffix(".mp4.work"), {})
+
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
+    manager = JobManager()
+    with TestClient(create_app(root=tmp_path, job_manager=manager), base_url="http://127.0.0.1:8765") as client:
+        alpha_id = client.post("/api/jobs/run", json={"input_path": "alpha.mp4"}).json()["job_id"]
+        beta_id = client.post("/api/jobs/run", json={"input_path": "beta.mp4"}).json()["job_id"]
+        _wait_for_job_status(client, alpha_id, {"completed"})
+        _wait_for_job_status(client, beta_id, {"completed"})
+
+        running_id = client.post("/api/jobs/run", json={"input_path": "running.mp4"}).json()["job_id"]
+        assert started.wait(5)
+        try:
+            assert manager.clear_terminal_targets(["running.mp4"]) == []
+            assert client.post("/api/workspace/clean", json={"target_path": "alpha.mp4", "all": True, "dry_run": True}).status_code == 200
+            assert {job["job_id"] for job in client.get("/api/jobs").json()} == {alpha_id, beta_id, running_id}
+
+            clean_one = client.post("/api/workspace/clean", json={"target_path": "alpha.mp4", "all": True, "dry_run": False, "confirm": True})
+            assert clean_one.status_code == 200
+            assert {job["job_id"] for job in client.get("/api/jobs").json()} == {beta_id, running_id}
+
+            clean_dir = client.post("/api/files/clean-caches", json={"dry_run": False, "confirm": True})
+            assert clean_dir.status_code == 200
+            assert {job["job_id"] for job in client.get("/api/jobs").json()} == {running_id}
+        finally:
+            release.set()
+        _wait_for_job_status(client, running_id, {"completed"})

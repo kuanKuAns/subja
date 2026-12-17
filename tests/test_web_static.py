@@ -178,6 +178,35 @@ def test_doctor_guidance_model_validation_and_accordion_layout(client):
     assert not re.search(r"(?<![A-Za-z0-9_%])[A-Za-z]:[/\\]", combined)
 
 
+def test_single_state_binding_badges_lock_and_dismiss(client):
+    page = client.get("/").text
+    app = client.get("/static/app.js").text
+    styles = client.get("/static/styles.css").text
+
+    for element_id in ("run-target-notice", "rerun-dialog", "cancel-rerun", "confirm-rerun"):
+        assert f'id="{element_id}"' in page
+    assert "该视频已完成翻译，确定要重新运行吗？" in page
+
+    for selector in (".file-state-badge", ".job-dismiss-btn", ".form-footer-notice", ".confirm-dialog"):
+        assert selector in styles
+
+    for snippet in (
+        "deriveMediaState",
+        "排队中",
+        "翻译中",
+        "压制中",
+        "已翻译",
+        "已压制",
+        "失败",
+        "已取消",
+        "该视频正在处理中，请等待完成或取消",
+        "该视频已完成翻译，确定要重新运行吗？",
+        "清除记录",
+        "method: 'DELETE'",
+    ):
+        assert snippet in app
+
+
 @pytest.mark.parametrize("path", [
     "/static/../server.py",
     "/static/%2e%2e/security.py",
