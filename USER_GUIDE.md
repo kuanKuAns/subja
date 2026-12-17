@@ -1,8 +1,8 @@
-# USER_GUIDE.md — `subja` V0.2 用户使用指南
+# USER_GUIDE.md — `subja` V0.2.1 用户使用指南
 
-[中文首页](README_zh.md) · [English README](README.md)
+[中文首页](README.md) · [English README](README_en.md) · [接口契约](API_CONTRACT.md)
 
-`subja` V0.2 是一款本地优先的日语和英语视频简体中文字幕工具，基于 Python 3.11+ 构建，支持 `uv` / `pipx` 安装。核心 CLI 可独立使用，可选的 `subja[web]` 提供本地浏览器工作台。
+`subja` V0.2.1 是一款本地优先的日语和英语视频简体中文字幕工具，基于 Python 3.11+ 构建，支持 `uv` / `pipx` 安装。核心 CLI 可独立使用，可选的 `subja[web]` 提供本地浏览器工作台。
 
 ---
 
@@ -27,13 +27,13 @@
 
 将两份模型放入对应平台的用户数据目录即可自动发现。程序也会检查 `platformdirs` 用户缓存目录下的 `models/`。
 
-| 平台 | 用户数据目录下的 `models/` |
+| 平台 | 默认自动发现 `models/` 目录 |
 | --- | --- |
+| Windows | `%LOCALAPPDATA%\subja\models\`（单层目录，向下兼容旧版 `%LOCALAPPDATA%\subja\subja\models\`） |
 | Linux | `~/.local/share/subja/models/`（若设置 `$XDG_DATA_HOME`，则为 `$XDG_DATA_HOME/subja/models/`） |
 | macOS | `~/Library/Application Support/subja/models/` |
-| Windows | `%LOCALAPPDATA%\subja\subja\models\`（当前 `platformdirs` 默认行为） |
 
-可通过 `SUBJA_WHISPER_MODEL` 和 `SUBJA_VAD_MODEL` 指定模型文件，例如 Windows 上存放在 `%LOCALAPPDATA%\subja\models\` 时。CLI 也可用 `--whisper-model` 和 `--vad-model` 覆写。仅导入已校对的 `.srt` 时，无需安装 `whisper-cli` 或这两份模型。
+也可通过 `SUBJA_WHISPER_MODEL`、`SUBJA_VAD_MODEL` 与 `SUBJA_WHISPER_BIN` 指定自定义路径；CLI 也可用 `--whisper-model`、`--vad-model` 和 `--whisper-bin` 覆写。仅导入已校对的 `.srt` 时，无需安装 `whisper-cli` 或这两份模型。修改环境变量或新放入模型文件后，若正在使用 WebUI，请停止并重启 `subja web` 进程使体检结果生效。
 
 ### 1.2 安装 `subja`
 在仓库根目录中，可用 `uv` 或 `pipx` 从当前检出安装，也可直接运行：
@@ -71,6 +71,19 @@ export SUBJA_MODEL=qwen4:35b-a3b
 ```
 
 `subja` 不硬编码默认模型名。若使用 `qwen4:latest` 或其他尺寸、量化版本，请先运行 `ollama list`，再通过 `--model` 或 `SUBJA_MODEL` 指定实际安装的标签。
+
+### 1.4 适用场景、硬件速查与 Windows 原生推理路线
+
+- **适用边界**：`subja` 专注动画对话、人物访谈、节目解说、游戏剧情等**人声口语视频**；**不适用于重伴奏歌曲或音乐 MV**（Silero VAD 面向人声说话切分，强伴奏会过滤歌声或引入时间轴漂移）。
+- **四档硬件参考**：
+  1. **仅导入已校对 `.srt` + 云端 API**：几乎任意普通电脑即可（无需独显）；
+  2. **本地 `whisper-cli` + 云端 API**：8 GB+ 内存，CPU 或支持 Vulkan 的显卡加速；
+  3. **全本地 7B–14B 小模型**：16 GB 内存 + 8–12 GB 显存；
+  4. **主推全本地 `Qwen4-35B-A3B`（4-bit）**：**32 GB 内存 + 16 GB 显存** + NVMe SSD。其 4-bit 安装包磁盘约 **36.98 GB**，但其中约 **11.5–13.1 GB** 为 N-gram 词表层、按需从 SSD 流式读取，35B MoE 主体权重（每次激活约 3B 参数）运行仅占约 **21–23 GB** 内存/显存，因此 32 GB 内存 + 16 GB 显存即可混跑（务必配合 `LLAMA_ARG_CACHE_RAM=0` 与 `sentence` 模式 `--batch-size 4–6`）。
+- **Windows 原生双路线（推荐 Vulkan，AMD 显卡避免 WSL2 ROCm 透传）**：
+  - **路线 A（Ollama）**：安装原生 Windows Ollama，配置用户环境变量 `LLAMA_ARG_CACHE_RAM=0` 后重启 Ollama，WebUI 会自动读取并回填本机已装首个模型。
+  - **路线 B（LM Studio）**：启用 Vulkan 推理并开启 **Local Server**（默认 `http://127.0.0.1:1234/v1`），在 WebUI 选 **`OpenAI 兼容`** 或在 CLI 传 `--backend openai --openai-base-url http://127.0.0.1:1234/v1` 直连，本地端点无需填写 API Key。
+  - **AMD 显卡避坑**：在 Windows 上使用 AMD 显卡（如 RX 9000 系列等）时请直接使用原生 Windows **Vulkan**（Ollama 或 LM Studio），不要折腾 WSL2 ROCm 透传，以免触发驱动重置或花屏。
 
 ---
 
@@ -232,10 +245,10 @@ pipx install ".[web]"
 | `--port <PORT>` | 省略时从 `8765` 开始，遇到占用逐个尝试，最远到 `8784`。显式指定 `1..65535` 内的端口时只尝试该端口。 |
 | `--no-open` | 禁止自动打开浏览器，可手动访问实际监听地址。 |
 
-1. **浏览文件并检查环境。** 在文件页选择视频、已校对 SRT，或已有的 `.work` 目录。环境体检显示媒体工具、Whisper、字体和翻译后端的状态，Ollama 模型列表会从本机服务读取。
-2. **新建翻译任务。** 选择输入、语种、切轴模式、后端和模型，提交到串行队列。通过 SSE 查看阶段与批次进度，也可取消排队或运行中的任务。运行中取消会通知流水线，FFmpeg 和 Whisper 通常在数秒内退出，已发出的翻译请求需等到请求或批次边界。用相同输入和翻译选项重新提交、关闭强制重跑开关，即可复用已经完成的缓存和批次。
-3. **预览和校订。** 打开已有 L3 译文的工作区，选择 `default` 或 `cc_box`，调整边距、字体或每条字幕字符数，在 HTML5 视频上实时预览。行内校订只编辑译文，保存后重算译文 QC。用 `Ctrl/Cmd+S` 保存修改。焦点离开表单等交互控件后，用 `Space` 播放或暂停。
-4. **导出、压制和清理。** 用当前预览设置零模型重渲染 SRT/ASS，或提交硬字幕压制任务。清理时先选层级并预览路径，再确认删除。工作目录外的成品会保留。
+1. **浏览文件与环境体检。** 在左侧媒体文件栏打开视频、已校对 `.srt` 或 `.work` 工作区（每条媒体下方常驻「预览」「加入任务」按钮，并实时同步唯一的中文状态徽章：`排队中` / `翻译中` / `压制中` / `已翻译` / `已压制` / `失败` / `已取消`）。右上角「环境体检」以全中文展示 FFmpeg、Whisper、模型、Ollama/OpenAI 与中文字体状态及环境变量模板；若修改环境变量或放入新模型文件，需重启 `subja web` 进程后重新体检生效。
+2. **新建翻译任务与单视频状态绑定。** 打开表单时若本机已安装 Ollama 模型且输入框为空，会自动回填首个已装模型；未填模型时前端拦截提交并高亮报错。同一视频在任意时刻仅占 1 张状态卡片：正在 `排队中`/`翻译中`/`压制中` 的视频会硬锁「加入任务」「加入翻译队列」与「压制硬字幕」（接口返回 `409 Conflict` 防并发重跑）；已完成视频重跑翻译会弹出二次确认；`失败`/`已取消` 卡片右上角提供 `×` 一键清除并恢复显示磁盘真实状态。通过 SSE 查看阶段与批次进度，也可随时取消排队或运行中的任务。
+3. **预览、全窗口查看与行内校对。** 打开已完成 L3 翻译的工作区，头部以双行胶囊直观展示 `L1 识别`–`L4 导出` 就绪状态。可切换「字幕样式（默认描边 / 半透明底框）」与「SRT 导出（单语+双语 / 仅中文 / 仅双语）」，并在 HTML5 视频上实时叠加预览或点击右上角「全窗口」放大查看（按 `Esc` 退出）；下方两行状态栏实时显示播放时间、视频分辨率、当前条数与字体缩放。右侧支持「仅看待核对」筛选与 17 项通俗中文告警标签，`Ctrl/Cmd+S` 保存行内编辑后自动重算 QC。离开输入控件后按 `Space` 播放或暂停。
+4. **导出、压制与一键清理临时缓存。** 用当前预览设置零模型重渲染 SRT/ASS，或提交硬字幕压制任务（支持从「已翻译」直接发起压制并平滑流转状态）。清理缓存弹窗支持「一键清理临时缓存（当前工作区）」与「清理当前目录全部缓存」，也可展开高级按层清理；实际清理后自动清除已删目录对应的终态任务卡并保留原视频与成品字幕/视频。
 
 静态资源随包提供，无需构建或访问外链 CDN。WebUI 没有 API Key 输入框。若使用需要认证的 OpenAI 兼容端点，在启动 WebUI 前为服务进程设置 `SUBJA_OPENAI_API_KEY`（回退 `OPENAI_API_KEY`），并用 `SUBJA_OPENAI_BASE_URL` 配置与密钥对应的端点。诊断只显示密钥配置状态。
 
@@ -243,7 +256,7 @@ pipx install ".[web]"
 
 ## 4. 术语表（Glossary）JSON 格式
 
-术语表为 UTF-8 JSON 数组，**V0.2 上限 40 条**（`src <= 64` 字符，`dst <= 64` 字符，可选 `note <= 40` 字符）：
+术语表为 UTF-8 JSON 数组，**上限 40 条**（`src <= 64` 字符，`dst <= 64` 字符，可选 `note <= 40` 字符）：
 
 ```json
 [

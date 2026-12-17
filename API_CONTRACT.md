@@ -1,6 +1,6 @@
-# API_CONTRACT.md — `subja` V0.2 接口契约与参数规范
+# API_CONTRACT.md — `subja` V0.2.1 接口契约与参数规范
 
-本文档记录 `subja` V0.2 的内部数据 Schema、`<video>.work/` 四层缓存、6 个 CLI 子命令、流水线及可选本地 WebUI 的 HTTP 接口。ASS 视觉预设为 `default` 与 `cc_box`。
+本文档记录 `subja` V0.2.1 的内部数据 Schema、`<video>.work/` 四层缓存、6 个 CLI 子命令、流水线及可选本地 WebUI 的 HTTP 接口。ASS 视觉预设为 `default` 与 `cc_box`。
 
 ---
 
@@ -254,7 +254,9 @@ class TranslatedUnit:
 - **默认语种**：`--language ja`（保留 `en`）。
 - **默认切轴模式**：`--mode tight`（保留 `sentence`）。
 - **`tight` 模式**：
-  - 日语单段切分目标：`target=32`、`soft_max=36`、`minimum=5` 字符，时长 `<= 5500ms`，`lower_balance=0.25`（非 `tight` 为 `0.35`）；停顿封口：`gap >= 1000ms` 必切，`700 <= gap < 1000` 时仅在累计 `> 10000ms` 或 `> 65` 日文字符时切；禁止在片假名连续、汉字+平假名边界拆词，禁止留下孤立日语动词尾缀 `JA_VERB_TAILS`（`<= 6` 字符）；支持相邻短碎片与标点合并（`< 600ms`, `<= 36` 字, `<= 6500ms`）。
+  - 日语单段切分目标：`target=32`、`soft_max=36`、`minimum=5` 字符，时长 `<= 5500ms`，`lower_balance=0.25`（非 `tight` 为 `0.35`）；当仅因时长超限触发切分且 `pacing == "tight"` 且时长 `> TIGHT_HARD_MAX_MS`（`7000ms`）时，允许无句末/700ms 停顿回退切分；
+  - 停顿封口：`gap >= 1000ms` 必切，`700 <= gap < 1000` 时仅在累计 `> 10000ms` 或 `> 65` 日文字符时切；禁止在片假名连续、汉字+平假名边界拆词，禁止留下孤立日语动词尾缀 `JA_VERB_TAILS`（`<= 6` 字符）或极短粘连尾词（`_is_tiny_tail_unit`：`<= 2` 日文字符且 `< 300ms`）；
+  - 相邻碎片与标点合并：紧致间隔上限 `TIGHT_SEGMENT_SEAL_GAP_MS = 350ms`（结合 `vad_map` 原始最大静音间隔 `_max_vad_silence_gap` 判断）、非末尾封口省略号（`_ends_ellipsis`）不越界粘连；日语总长 `<= 36` 字（英文 `<= 72` 字），合并时长上限 `TIGHT_MAX_MERGE_MS = 6500ms`（动词尾缀合并硬上限 `TIGHT_HARD_MAX_MS = 7000ms`）。
   - 英文单段切分目标：`target=52`、`soft_max=66` 字符、`minimum=3` 词，合并上限 `<= 72` 字符 / `<= 6500ms`。
 - **`sentence` 模式**：
   - 译前合并上限：**`10000ms` / `65` 日文字符**（`whisper_length(..., True) <= 65`）；句末标点或 `gap >= 800ms` 立即封口；超限回溯自然边界（逗号或 `gap >= 350ms` 且左侧去标点 `>= 6` 字符且右侧非 `JA_VERB_TAILS`）。
@@ -267,10 +269,10 @@ class TranslatedUnit:
   - `en`：`['-t', str(threads), '-ml', '60', '-sow', '-ojf', '--vad', '-vm', <silero_vad_model>]`
   - 命令由适配器组装，固定使用上述时间戳和 VAD 参数。
   - **ASR Prompt 清洗**：去 URL，压缩控制字符与空白，`ja` 上限 `80` 字符、`en` 上限 `120` 字符，去除首尾标点。
-- **全局时间轴还原与前导拉伸钳位**：
+- **全局时间轴还原、静音防放大与首尾钳位**：
   - 必须解析 `whisper.log` 中的 `vad_segment_info: orig_start: ..., orig_end: ..., vad_start: ..., vad_end: ...` 构建 `vad_map`；
-  - 调用 `restore_whisper_times` / `remap_vad_timestamp`（`raw_overflow > 150` 且减小溢出，或 `mapped_distance + 150 < raw_distance`）将拼接 VAD 空间内的 token 时间戳还原回全局原片毫秒时间轴；
-  - 前导拉伸钳位：若连续前导单元满足 `dur > 800 * char_len` 且（`dur > 2500 and len(units) > 1` 或 `char_len <= 4 and dur > 1500`），压缩为 `max(400, 300 * char_len)` 并向锚点末尾紧凑回推；
+  - 调用 `restore_whisper_times`（内部启用 `clamp_silence_gap=True`）将拼接 VAD 空间内的 token 时间戳还原回全局原片毫秒时间轴（`raw_overflow > 150` 且减小溢出，或 `mapped_distance + 150 < raw_distance`）：当原始静音缝 `orig_gap >= 600ms` 且 `0 < vad_gap < orig_gap` 时，仅允许从静音缝两端各向内夹紧不超过 `orig_gap // 2`（防止跨长静音边界被比例线性放大）；公开函数 `remap_vad_timestamp()` 保持默认线性语义；
+  - 段首/段尾 VAD 对齐与前导拉伸钳位：若检测到段首少数 token 越过前段静音漂移到更早时间（`_snap_vad_lead`，计入 `stretched_clamped_count`）则收拢回实际 `vad_map` 起始段；若段尾溢出最近重叠 VAD 段（`_clamp_vad_tail`）则钳回 `orig_end`；对连续前导拉伸单元（`dur > 800 * char_len` 且满足 `dur > 2500 and len(units) > 1` 或 `char_len <= 4 and dur > 1500`）压缩为 `max(400, 300 * char_len)`；对极短塌缩段（`_repair_collapsed_runs`）按可见字宽比例重分配，并在 `build_asr_document` 对 `<= 20ms`（含 1ms 瞬闪段）在不超过下一段/`vad_map` 边界/总时长的前提下扩展至最多 `250ms`；
   - 幻觉过滤（`amara.org`、`subtitles/transcribed/captioned by`、`字幕作成/字幕提供`、连续重复致谢及高频循环串）与前后 `±80ms` 安全 padding（严禁越过段边界或发生时间重叠）。
 
 ### 5.3 Ollama 原生翻译客户端（`adapters/ollama.py` & `core/translator.py`）
@@ -304,12 +306,13 @@ class TranslatedUnit:
 ### 5.5 中文后处理与排版（`core/typeset.py`）
 - **日/繁异体字归一化**：完整内置 **258 组** `CJK_VARIANT_TO_SIMPLIFIED` 映射（如 `鎧->铠`、`剣->剑`、`竜->龙`、`撃->击` 等），**仅作用于导出视图**，绝不修改 L3 `translated.json`。
 - **坏断行修复 `rebalance_chinese_bad_breaks` 精确窗口与安全护栏**：
-  - 外层准入：相邻间隔 `gap < 800ms`，两侧非空；
+  - 外层准入：`REBALANCE_MAX_GAP_MS = 250`（仅当相邻间隔 `gap < 250ms` 且两侧非空时触发跨条修复）；
+  - 最大边界偏移约束：`REBALANCE_MAX_SHIFT_MS = 1000`（所有 4 个修复阶段的新切分点 `midpoint` 距原中点及左右原始端点的偏移均不得超过 `1000ms`，防止跨长句大幅推轴）；
   - 合并窗口总时长 `duration = t1 - t0 >= 900ms`，切分点 `midpoint` 钳位 `[t0 + 450, t1 - 450]`；
-  - **前移（Forward shift）**：句末标点后残留可见字符 `<= 20`，或逗号/顿号/分号/冒号后残留 `<= 5` 字符且匹配 `ZH_FORWARD_TAILS`（左侧去标点 `>= 4` 字符，且不跨成对定界符）；
-  - **短语启发式切分（Phrase cuts）**：仅当 `gap < 600ms` 且左句未以 `ZH_SENTENCE_END` 结束，按 5 类规则（标点引导词 `ZH_PUNCTUATED_LEAD_INS`、口语空格引导词 `ZH_SPOKEN_LEAD_INS`、代词主谓边界、数字+量词 `ZH_NUMBER_UNITS`、程度副词/的/得边界）切分，并强制校验左侧去标点 `>= 4`、右侧去标点 `>= 2` 及 `_balanced_chinese_delimiters()` 成对括号平衡；
-  - **后拉（Backward pull）**：左句非句末/分号/冒号/左括号时，向右句首句末标点拉取 `<= 5` 个可见字符（右余部去标点 `>= 2` 字符，且括号在 `head` 内闭合）；
-  - **依赖尾/悬空虚词兜底修复**：`gap < 600ms` 且满足 `chinese_dependent_tail(right)`（`<= 6` 字符）或 `left.endswith(ZH_DANGLING_WORDS)`；优先按停顿评分重选合法切分点，并向 `pause_anchors` 在 **`±600ms`**（且距估计点 `±600ms`、保留 `min 500ms` 若 `duration >= 1000ms`）吸附；无合法切点且总长 `<= 9` 字（或 `<= max_cue_chars` 且 `duration <= 6500ms`）时合并为单条。
+  - **前移（Forward shift）**：句末标点（`。！？!?`）后残留可见字符 `<= 6`（且不含内部停顿标点或句末语气词 `_ZH_MODAL_ENDINGS`），或逗号/顿号/分号/冒号后残留 `<= 5` 字符且匹配 `ZH_FORWARD_TAILS`（左侧去标点 `>= 4` 字符，且不跨成对定界符）；
+  - **短语启发式切分（Phrase cuts）**：仅当左句未以 `_ZH_ALL_SENTENCE_END` 结束，按 5 类规则（标点引导词 `ZH_PUNCTUATED_LEAD_INS`、口语空格引导词 `ZH_SPOKEN_LEAD_INS`、代词主谓边界、数字+量词 `ZH_NUMBER_UNITS`、程度副词/的/得边界）切分，并强制校验左侧去标点 `>= 4`、右侧去标点 `>= 2` 及 `_balanced_chinese_delimiters()` 成对括号平衡；
+  - **后拉（Backward pull）**：左句非 `_ZH_ALL_SENTENCE_END`/分号/冒号/左括号时，向右句首句末标点拉取 `<= 5` 个可见字符（右余部去标点 `>= 2` 字符，且括号在 `head` 内闭合）；
+  - **依赖尾/悬空虚词兜底修复**：满足 `chinese_dependent_tail(right)`（`<= 6` 字符）或 `left.endswith(ZH_DANGLING_WORDS)`；优先按停顿评分重选合法切分点，并向 `pause_anchors` 在 **`±600ms`**（且距估计点 `±600ms`、保留 `min 500ms` 若 `duration >= 1000ms`）吸附；无合法切点且总长 `<= 9` 字（或 `<= max_cue_chars` 且 `duration <= 6500ms`）时合并为单条。
 - **两行均衡折行**：
   - 单行 **`<= 20` 字**，最多 **`2` 行**；
   - `_wrap_balanced_two_lines` 按优先级分级：Tier 0（句末标点 `。！？`） > Tier 1（`；，、——`） > Tier 2（`：`） > **Tier 3（口语空格优先折行，要求两侧去标点 `>= 4` 且邻接 `ZH_PAUSE_NEIGHBOR` 中文/标点字符）** > Tier 4（合法虚词/连词边界）；全程保护成对定界符 `《「『“（(` 与连字符/特定词组。
@@ -322,7 +325,7 @@ class TranslatedUnit:
   - `cc_box`：`BorderStyle=3`、`Outline=10`、**`Shadow=0`**、`OutlineColour=&H26000000`、`BackColour=&H26000000`。
 - **分辨率等比缩放与跨平台字体回退**：
   - 缩放系数：`scale = min(width / 1920, height / 1080)`（兼顾 16:9 横屏、720p/4K 与竖屏视频），`size`、`outline`、`shadow`、`margin_l/r/v` 按比例缩放，放开 4K 下 `size > 100` 的校验上限（允许 `8..320`）。
-  - 跨平台字体回退：优先匹配 `Noto Sans CJK SC` / `Source Han Sans SC`（系数 `1.0`）；Linux 回退 `WenQuanYi Micro Hei`、macOS 回退 `PingFang SC` / `Hiragino Sans GB`、Windows 回退 `Microsoft YaHei` / `SimHei`；当回退至系统黑体（`Microsoft YaHei`、`PingFang SC`、`SimHei`、`Hiragino Sans GB` 等字形偏大字体）时，自动将渲染字号乘以 **`0.78~0.85`**（默认 `0.82`）补偿视觉字宽。
+  - 跨平台字体回退与真实探测：优先匹配 `Noto Sans CJK SC` / `Source Han Sans SC`（系数 `1.0`）；Linux 回退 `WenQuanYi Micro Hei`、macOS 回退 `PingFang SC` / `Hiragino Sans GB`、Windows 回退 `Microsoft YaHei` / `SimHei` / `DengXian`。优先调用 `fc-list` 探测已安装字族；若无 `fc-list`，Windows 回退扫描注册表（`HKLM`/`HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`）与系统/用户 `Fonts` 目录中的字体文件名，macOS 回退扫描 `/System/Library/Fonts`、`/Library/Fonts`、`~/Library/Fonts`。回退至系统黑体时，自动将渲染字号乘以 **`0.78~0.85`**（默认 `0.82`）补偿视觉字宽。
 
 ### 5.7 独立硬字幕压制 `burn`（`adapters/media.py`）
 - 预检 `ffmpeg -hide_banner -filters` 必须包含 `subtitles` 滤镜；
@@ -339,14 +342,14 @@ class TranslatedUnit:
 - 内部单元类型：`Unit = tuple[str, int, int]`（`text, start_ms, end_ms`）；`VadTuple = tuple[int, int, int, int]`（`vad_start, vad_end, orig_start, orig_end`，毫秒）。
 - `parse_whisper_vad_map(log_text: str) -> list[VadTuple]`：解析 `vad_segment_info`，秒 -> `round(x*1000)`，要求 `vad_start < vad_end` 且 `orig_start <= orig_end`，按元组排序。
 - `vad_tuples_to_spans(vad_map) -> tuple[VadSpan, ...]`：转换为 `schema.VadSpan`，丢弃 `orig_start == orig_end` 或在 vad / orig 任一时间轴上与前一项重叠的条目。
-- `remap_vad_timestamp(ms, vad_map) -> int`、`restore_whisper_times(tokens, seg_start, seg_end, vad_map)`：将 VAD 空间时间戳还原回全局原片时间轴；`vad_map is None`（无 VAD 日志）才启用线性比例回拉分支，`vad_map == []` 视为已知无 VAD。
-- `whisper_units(segment, japanese, seg_start, seg_end, vad_map=None) -> list[Unit]`：含 UTF-8 断字恢复与前导拉伸钳位；`whisper_units_with_stats(...)` 额外返回被钳位单元数。
-- `build_asr_document(native_payload: Mapping, language, *, vad_map=None, duration_ms=None, provenance=None) -> AsrDocument`：仅保留至少产生一个单元的 Whisper 段并重新编号为连续 0-based；对时间戳做单调化（`start = max(start, prev_end)`，`end = max(end, start + 1)`）。`TimingQuality.mode`：无 token -> `segment_only`；有 token 且任一段实际发生 VAD 还原 -> `token_vad_restored`；否则 `token_raw`。`spans[*].source_kind`：有 token 的段为 `token_unit`，无 token 回退整段为 `segment_fallback`。
+- `remap_vad_timestamp(ms, vad_map) -> int`、`restore_whisper_times(tokens, seg_start, seg_end, vad_map)`：将 VAD 空间时间戳还原回全局原片时间轴（`restore_whisper_times` 内部开启静音缝防放大钳位 `clamp_silence_gap=True`）；`vad_map is None`（无 VAD 日志）才启用线性比例回拉分支，`vad_map == []` 视为已知无 VAD。
+- `whisper_units(segment, japanese, seg_start, seg_end, vad_map=None) -> list[Unit]`：含 UTF-8 断字恢复、VAD 首尾对齐（`_snap_vad_lead` / `_clamp_vad_tail`）、前导拉伸钳位与极短塌缩修复；`whisper_units_with_stats(...)` 额外返回被钳位单元数。
+- `build_asr_document(native_payload: Mapping, language, *, vad_map=None, duration_ms=None, provenance=None) -> AsrDocument`：仅保留至少产生一个单元的 Whisper 段并重新编号为连续 0-based；对时间戳做单调化（`start = max(start, prev_end)`，`end = max(end, start + 1)`），并对 `<= 20ms` 的极短段在无碰撞前提下扩至最多 `250ms`。`TimingQuality.mode`：无 token -> `segment_only`；有 token 且任一段实际发生 VAD 还原 -> `token_vad_restored`；否则 `token_raw`。`spans[*].source_kind`：有 token 的段为 `token_unit`，无 token 回退整段为 `segment_fallback`。
 
 ### 6.2 `core/segment.py`
 - `Cue = tuple[str, int, int]`；公开输出 `SpeechCue(text, start_ms, end_ms, source_segment_indices)`（冻结 dataclass）。
 - `is_punctuation_only(text)`、`strip_punctuation(text)`、`filter_whisper_hallucinations(cues) -> list[Cue]`、`split_whisper_span`、`merge_whisper_fragments`、`whisper_groups`、`whisper_pause_seals`。
-- `regroup_whisper_transcription(doc: AsrDocument, pacing: Literal["tight", "sentence"] = "tight") -> list[SpeechCue]`：基于 `doc.spans` / `doc.segments` 重组（`±80ms` padding 以所在 Whisper 段边界为上限）。`pacing="tight"` 且 `ja` 时启用 `lower_balance=0.25`、`700~1000ms` 条件封口与 `JA_VERB_TAILS` 防碎尾；其余情形采用通用非 tight 分段参数。
+- `regroup_whisper_transcription(doc: AsrDocument, pacing: Literal["tight", "sentence"] = "tight") -> list[SpeechCue]`：基于 `doc.spans` / `doc.segments` 与 `doc.vad_map` 重组（`±80ms` padding 以所在 Whisper 段边界为上限）。`pacing="tight"` 且 `ja` 时启用 `lower_balance=0.25`、`TIGHT_SEGMENT_SEAL_GAP_MS = 350`、`TIGHT_MAX_MERGE_MS = 6500`、`TIGHT_HARD_MAX_MS = 7000`、`700~1000ms` 条件封口与 `JA_VERB_TAILS`/短尾词防碎尾；其余情形采用通用非 tight 分段参数。
 - `build_sentence_segments(cues, language) -> tuple[tuple[SourceUnit, ...], tuple[int, ...]]`：`sentence` 合句（`<=10000ms` 且 `<=65` 字、句末或 `gap >= 800ms` 封口、自然边界回溯），锚点 `PauseAnchor(t_ms=(left.end+right.start)//2, char_ratio, gap_ms)`；第二项为全文档去重升序的 `pause_anchors_ms`。
 - `build_tight_source_units(cues, language)` 返回同型结果（无锚点，`pause_anchors_ms=()`）；`segment_asr_document(doc, mode)` 为统一入口（`mode` 同时作为 `pacing`）。`SourceUnit.id = f"u-{index + 1:06d}"`。
 
@@ -366,7 +369,7 @@ class TranslatedUnit:
 - `CJK_VARIANT_TO_SIMPLIFIED`（258 组 `str.maketrans` 映射表）与 `normalize_cjk_variant_chars(text: str) -> str`。
 - 避头尾布局：`layout_units(text: str) -> list[str]`、`layout_wrap(text: str, limit: int) -> list[str] | None`。
 - 成对定界符与切分：`chinese_dependent_tail`、`_paired_protected_indices`、`_balanced_chinese_delimiters`、`chinese_split_points`。
-- 两行均衡折行与坏断行修复：`_wrap_balanced_two_lines(text, max_chars=20)`、`wrap_chinese_cue`、`rebalance_chinese_bad_breaks(rows, pause_anchors=None, *, max_cue_chars=None, max_chars_per_line=20, max_lines=2)`（前移、5 类短语切分含 `ZH_HEAD_BOUNDARY`、后拉、依赖尾/悬空虚词兜底与 `±600ms` 锚点吸附，`duration >= 900ms` 与 `[t0+450, t1-450]` 安全护栏）。
+- 两行均衡折行与坏断行修复：`_wrap_balanced_two_lines(text, max_chars=20)`、`wrap_chinese_cue`、`rebalance_chinese_bad_breaks(rows, pause_anchors=None, *, max_cue_chars=None, max_chars_per_line=20, max_lines=2)`（`REBALANCE_MAX_GAP_MS = 250`、`REBALANCE_MAX_SHIFT_MS = 1000`，含前移 `<= 6`/`<= 5` 字符、5 类短语切分含 `ZH_HEAD_BOUNDARY`、后拉、依赖尾/悬空虚词兜底与 `±600ms` 锚点吸附，`duration >= 900ms` 与 `[t0+450, t1-450]` 安全护栏）。
 - 译后分条：`split_sentence_translation_rows(rows, anchors_by_id=None, *, max_chars_per_line=20, max_lines=2, max_cue_chars=26)`（默认 `max_cue_chars=26`，支持覆写，`±800ms` 停顿吸附，单条最小 `700ms`）；`split_long_subtitle_rows(rows, *, max_chars_per_line=20, max_lines=2, min_chunk_ms=100, max_cue_chars=None)`；统一入口 `typeset_translated_units(units, *, mode="tight", pause_anchors_ms=None, max_cue_chars=None, max_chars_per_line=20, max_lines=2) -> list[DisplayCue]`。
 
 ### 6.6 `core/render.py`
@@ -380,7 +383,7 @@ class TranslatedUnit:
 ## 7. 外部适配层公开接口
 
 - `config` 提供 `resolve_model(model=None, *, backend="ollama")`、`resolve_ollama_url(url=None)`、`resolve_openai_base_url(url=None)` 与 `get_openai_api_key()`。显式值优先于环境变量，OpenAI 兼容本地服务可在无密钥时调用。Base URL 支持 HTTP(S) 和可选路径前缀。统一用 `redact_secrets(text, secrets=())` 屏蔽 Bearer 凭据、`sk-…` 与显式及已配置的密钥。
-- `resolve_executable(name, override=None)`、`resolve_whisper_bin(override=None)`、`resolve_whisper_model(override=None)` 与 `resolve_vad_model(override=None)` 返回可用路径，未命中时抛出 `ConfigError`。模型自动探测 `platformdirs` 的用户数据及缓存目录下的 `models/`，使用 `ggml-large-v3-turbo.bin` 和 `ggml-silero-v6.2.0.bin`。 `detect_cjk_font(preferred=None)` 返回 `(font_name, scale)`。
+- `resolve_executable(name, override=None)`、`resolve_whisper_bin(override=None)`、`resolve_whisper_model(override=None)` 与 `resolve_vad_model(override=None)` 返回可用路径，未命中时抛出 `ConfigError`。默认自动探测优先使用 `platformdirs.user_data_dir("subja", appauthor=False)` / `user_cache_dir("subja", appauthor=False)` 下的单层 `models/`（如 Windows `%LOCALAPPDATA%\subja\models\`），在 Windows 上继续兼容回退旧双层目录（`appauthor="subja"`）；使用 `ggml-large-v3-turbo.bin` 和 `ggml-silero-v6.2.0.bin`。`detect_cjk_font(preferred=None)` 返回 `(font_name, scale)`。
 - `media.probe_media(path, *, ffprobe="ffprobe") -> MediaInfo` 返回 `duration_ms`、`width`、`height` 与 `audio_tracks`（索引、编码、声道、采样率与语言），纯音频分辨率为 `0 × 0`。 `extract_audio_wav(source, output, *, ffmpeg="ffmpeg", cancel_event=None) -> Path`、`check_subtitles_filter(*, ffmpeg="ffmpeg") -> bool`、`burn_subtitles(source, subtitles, output, *, ffmpeg="ffmpeg", ffprobe="ffprobe", crf=23, preset="veryfast", threads=0, audio_codec="aac", cancel_event=None) -> Path` 处理本地文件。压制支持无音轨视频。进程及校验失败抛出 `MediaError`。
 - `whisper.run_whisper_asr(audio, work_dir, *, language="ja", whisper_bin=None, whisper_model=None, vad_model=None, threads=4, prompt=None, duration_ms=None, cancel_event=None) -> AsrDocument` 接受 `WorkDir` 或工作目录路径，采集 L1 原生 JSON 与日志，由调用方提交标准 ASR 缓存。 `import_from_srt(path, *, language="ja", duration_ms=None) -> AsrDocument` 保留原 cue 时间，拒绝重叠或乱序，使用 `imported_srt`。适配器失败抛出 `WhisperError`。
 - 两个翻译模块均提供 `translate(sources, *, model=None, base_url=None, batch_size=None, glossary=None, work_dir=None, binding_hash=None, transport=None, on_batch_progress=None, cancel_event=None) -> tuple[TranslatedUnit, ...]`。语种与模式取自 `SourceUnit`，可注入 HTTPX transport。Ollama 另接收 `num_ctx=8192`（最低 6144）、`unload_after=False`，OpenAI 另接收 `reasoning_effort=""`。一次常规请求最多三次尝试，净重译仅尝试一次并按漏词减少量决定是否采纳。
@@ -424,18 +427,20 @@ class TranslatedUnit:
 | `GET /api/health` | 无 | `200`，`{status, version, root_name}`。 |
 | `GET /api/doctor` | 可选查询参数 `ollama_url`、`openai_base_url` | `200`，脱敏诊断及后端连通性。OpenAI 端点覆写不合规 `400`。 |
 | `GET /api/ollama/models` | 可选查询参数 `ollama_url` | `200`，`{reachable, models, recommended, configured_model, error}`。探测失败以 `reachable: false` 表示。URL 配置非法 `400`。 |
-| `GET /api/files` | 查询参数 `path=""`，空值代表根目录 | `200`，`{path, entries}`，包含目录、工作目录、支持的视频及 SRT/ASS/JSON 文件。目标非目录 `400`，路径不安全 `403`，目标缺失 `404`。 |
+| `GET /api/files` | 查询参数 `path=""`，空值代表根目录 | `200`，`{path, entries}`，包含目录、工作目录、支持的视频及 SRT/ASS/JSON 文件。`video` 与 `srt` 条目额外返回只读 `disk_stage`（`"none" \| "translated" \| "burned"`）。目标非目录 `400`，路径不安全 `403`，目标缺失 `404`。 |
+| `POST /api/files/clean-caches` | `CleanDirectoryCachesRequest` | `200`，`{path, dry_run, work_dirs, total_count, total_files, total_bytes, deleted, skipped_locked}`。仅清理目标目录下一级合法 `.work` 目录并跳过锁占用目录；真实删除后自动清除被删目录对应的终态任务卡。未确认删除或非目录 `400`，路径不安全 `403`，目标缺失 `404`。 |
 | `GET /api/workspace` | 必填查询参数 `path` | `200`，`{target_path, work_dir, exists, manifest, layers, qc, usage, outputs, media_id, media_url}`。接受视频、SRT 或 `.work` 目录，工作目录缺失时可返回 `exists: false`。目标类型或缓存无效 `400`，路径不安全 `403`，目标缺失 `404`。 |
 | `POST /api/workspace/preview` | `PreviewRequest` | `200`，流水线预览结果。L3 或选项无效 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
 | `PATCH /api/workspace/translations` | `UpdateTranslationsRequest` | `200`，`{unit_count, updated_count, qc}`。L3 无效或索引越界 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
 | `POST /api/workspace/render` | `RenderRequest` | `200`，`{work_dir, outputs, reused_layers, burned_video}`，路径相对工作区。L3 或选项无效 `400`，路径不安全 `403`，目标缺失 `404`，工作目录锁占用 `409`。 |
-| `POST /api/workspace/clean` | `CleanRequest` | `200`，`{paths, dry_run}`。未确认删除、工作目录或缓存无效 `400`，路径不安全 `403`，输入目标缺失 `404`，工作目录锁占用 `409`。 |
+| `POST /api/workspace/clean` | `CleanRequest` | `200`，`{paths, dry_run}`。真实清理成功后同步清除对应目标的终态任务记录（不影响进行中任务）。未确认删除、工作目录或缓存无效 `400`，路径不安全 `403`，输入目标缺失 `404`，工作目录锁占用 `409`。 |
 | `GET /api/media/{media_id}` | 媒体 ID，可选 `Range` 请求头 | `200` 全文件流或 `206` 单段字节流。路径重新检查失败 `403`，未知或已失效 ID `404`，无效或不可满足的范围 `416`。 |
-| `GET /api/jobs` | 无 | `200`，任务快照列表，最新提交的任务在前。 |
-| `POST /api/jobs/run` | `RunJobRequest` | `202`，排队快照。提交时输入或配置无效 `400`，路径不安全 `403`，文件缺失 `404`。执行错误记录在终态快照。 |
-| `POST /api/jobs/burn` | `BurnJobRequest` | `202`，排队快照。提交时输入无效 `400`，路径不安全 `403`，文件缺失 `404`。执行错误记录在终态快照。 |
+| `GET /api/jobs` | 无 | `200`，任务快照列表，最新提交的任务在前（按规范化目标单槽去重）。 |
+| `POST /api/jobs/run` | `RunJobRequest` | `202`，排队快照。若同一规范化目标已有 `queued`/`running` 任务（`run` 或 `burn`），返回 `409 Conflict`；若仅有旧终态记录则原子覆盖。提交时输入或配置无效 `400`，路径不安全 `403`，文件缺失 `404`。 |
+| `POST /api/jobs/burn` | `BurnJobRequest` | `202`，排队快照。若同一规范化目标已有 `queued`/`running` 任务（`run` 或 `burn`），返回 `409 Conflict`；若仅有旧终态记录则原子覆盖。提交时输入无效 `400`，路径不安全 `403`，文件缺失 `404`。 |
 | `GET /api/jobs/{job_id}` | 任务 ID | `200`，任务快照。未知 ID `404`。 |
 | `POST /api/jobs/{job_id}/cancel` | 任务 ID，空请求体或空 JSON 对象 | `200`，当前任务快照。未知 ID `404`。 |
+| `DELETE /api/jobs/{job_id}` | 任务 ID | `200`，`{deleted: true, job_id, target}`。仅允许清除终态（`completed`/`failed`/`cancelled`）记录；进行中返回 `409 Conflict`，未知 ID `404`，跨站写入 `403`。 |
 | `GET /api/jobs/{job_id}/events` | 任务 ID | `200`，`text/event-stream`。未知 ID `404`。 |
 
 ### 9.2 JSON 请求模型
@@ -448,6 +453,7 @@ class TranslatedUnit:
 - **`PreviewRequest`** 与 **`RenderRequest`** 需要非空白 `target_path`，接受通用渲染参数。`RenderRequest` 另接受 `out_dir`。
 - **`UpdateTranslationsRequest`** 需要非空白 `target_path` 和非空 `edits` 对象。键是零基 L3 条目索引，用十进制字符串表示，转换为整数后须唯一。值为非空白译文。
 - **`CleanRequest`** 需要非空白 `target_path`，另有 `layer=l4`（`l1 / l2 / l3 / l4 / all`）、`all=false`、`dry_run=true`、`confirm=false`。实际删除须同时传入 `dry_run=false` 和 `confirm=true`。
+- **`CleanDirectoryCachesRequest`** 接受 `path=""`（默认根目录）、`dry_run=false`、`confirm=false`。非试跑删除须传入 `confirm=true`。
 - **`CancelRequest`** 没有可设置的字段。
 
 ### 9.3 本地绑定、路径与凭据
@@ -459,5 +465,5 @@ class TranslatedUnit:
 
 ### 9.4 串行任务与 SSE
 
-- `JobManager` 在单个后台线程按提交顺序运行 `run` 和 `burn` 任务。快照包括 `job_id`、`kind`、`status`、`target`、`created_at`、`started_at`、`finished_at`、`stage`、`current`、`total`、`cache_hit`、`message`、`result` 和 `error`。状态为 `queued`、`running`、`completed`、`failed` 或 `cancelled`。排队任务立即取消。取消运行中任务会设置事件，流水线收到取消后更新终态。取消已终结的任务返回现有快照。
+- `JobManager` 在单个后台线程按提交顺序运行 `run` 和 `burn` 任务，并以 `normalize_target()` 规范化后的相对 POSIX 路径为单槽主键（`run` 与 `burn` 共用同一视频槽位）：进行中（`queued`/`running`）拒绝同目标重复入队并抛出 `JobConflictError`（`409`），已有旧终态记录（`completed`/`failed`/`cancelled`）时在新任务提交锁内原子覆盖；`delete_job()` 仅允许移除终态记录；`clear_terminal_targets()` 在清理缓存后清除对应终态槽位而不影响进行中任务。快照包括 `job_id`、`kind`、`status`、`target`、`created_at`、`started_at`、`finished_at`、`stage`、`current`、`total`、`cache_hit`、`message`、`result` 和 `error`。状态为 `queued`、`running`、`completed`、`failed` 或 `cancelled`。排队任务立即取消。取消运行中任务会设置事件，流水线收到取消后更新终态。取消已终结的任务返回现有快照。
 - SSE 帧包含 `event: progress` 或 `event: done` 和 `data: <JSON 任务快照>`，以空行结束。连接建立时重放该任务最近最多 128 条事件，随后发送实时事件。排队、开始及阶段更新发送 `progress`，终态发送 `done` 并结束事件流。连接携带 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`。

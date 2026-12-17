@@ -1,4 +1,4 @@
-# AGENTS.md — `subja` V0.2 Engineering Guidelines
+# AGENTS.md — `subja` V0.2.1 Engineering Guidelines
 
 `subja` is a **Japanese-first, Local-first** tool for generating Simplified Chinese subtitles from Japanese and English video (Python 3.11+, distributed via `uv` / `pipx`). The CLI can run on its own, and the optional Web UI provides a local browser workspace. All contributors and coding agents working on this repository must follow these guidelines.
 
