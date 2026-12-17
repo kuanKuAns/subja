@@ -2,6 +2,7 @@
 
 import re
 from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 
@@ -97,6 +98,84 @@ def test_static_assets_include_directory_cleanup_controls_and_preference(client)
     assert "/api/files/clean-caches" in app
     assert "subja_show_work_dirs" in app
     assert not re.search(r"\btoken\b", page + app + client.get("/static/styles.css").text, re.I)
+
+
+def test_sidebar_stage_fullwindow_and_localized_controls(client):
+    page = client.get("/").text
+    app = client.get("/static/app.js").text
+    styles = client.get("/static/styles.css").text
+
+    # Task A: Pin-shaped persistent text action buttons in sidebar
+    assert "file-text-btn" in app
+    assert "'预览'" in app
+    assert "'加入任务'" in app
+    actions_css = re.search(r"\.file-actions\s*\{[^}]*\}", styles)
+    assert actions_css is not None
+    assert "opacity: 0" not in actions_css.group(0)
+
+    # Task B: Work dir subtitle removed; two-line L1-L4 pills
+    assert 'id="workspace-path"' not in page
+    for code, label in (("L1", "识别"), ("L2", "切轴"), ("L3", "翻译"), ("L4", "导出")):
+        assert f"'{code}'" in app and f"'{label}'" in app
+
+    # Task C: Fullwindow preview controls and Escape handling
+    assert 'id="stage-frame"' in page
+    assert 'id="toggle-fullwindow"' in page
+    assert ".stage-frame.is-fullwindow" in styles
+    assert "position: fixed;" in styles
+    assert "inset: 0;" in styles
+    assert "退出全窗口" in app
+    assert "'Escape'" in app
+
+    # Task D: 2x2 timeline fields and Chinese preset/format labels preserving backend values
+    for element_id in ("preview-resolution", "preview-font"):
+        assert f'id="{element_id}"' in page
+    for expected in (
+        "字幕样式", "默认描边", "半透明底框",
+        "SRT 导出", "单语+双语", "仅中文", "仅双语",
+        'data-style-value="default"', 'data-style-value="cc_box"',
+        'data-format-value="both"', 'data-format-value="zh"', 'data-format-value="bilingual"',
+    ):
+        assert expected in page
+
+
+def test_all_translator_qc_codes_are_mapped_to_chinese(client):
+    page = client.get("/").text
+    app = client.get("/static/app.js").text
+    assert "仅看待核对" in page
+
+    translator_path = Path(__file__).resolve().parents[1] / "src" / "subja" / "core" / "translator.py"
+    translator_source = translator_path.read_text(encoding="utf-8")
+    codes = set(re.findall(r'(?:QcIssue|flag)\(\s*"([A-Z0-9_]+)"', translator_source))
+    assert len(codes) >= 17
+    for code in sorted(codes):
+        assert re.search(rf"\b{re.escape(code)}\s*:", app), f"Missing Chinese QC mapping for {code}"
+
+
+def test_doctor_guidance_model_validation_and_accordion_layout(client):
+    page = client.get("/").text
+    app = client.get("/static/app.js").text
+    styles = client.get("/static/styles.css").text
+    preview = client.get("/static/preview.js").text
+
+    # Task F: Doctor setup guide & restart warning
+    assert "Whisper 与本地环境配置提示" in page
+    assert "SUBJA_MODEL" in page
+    assert "LLAMA_ARG_CACHE_RAM=0" in page
+    assert "subja web" in app and "Ctrl+C" in app
+
+    # Task G: Model validation, no hardcoded model name, and non-shrinking accordions
+    assert 'id="model-error"' in page
+    assert "请先选择或填写翻译模型（可点击“刷新模型”读取本机已安装的 Ollama 模型）" in app
+    assert "qwen4:35b-a3b" not in page + app
+    accordion_css = re.search(r"\.accordion\s*\{[^}]*\}", styles)
+    assert accordion_css is not None
+    assert "flex: 0 0 auto;" in accordion_css.group(0)
+
+    # Zero host-specific absolute paths in static assets
+    combined = page + app + styles + preview
+    assert "/home/" not in combined
+    assert not re.search(r"(?<![A-Za-z0-9_%])[A-Za-z]:[/\\]", combined)
 
 
 @pytest.mark.parametrize("path", [

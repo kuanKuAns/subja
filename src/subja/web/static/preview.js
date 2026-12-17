@@ -88,6 +88,7 @@ export class SubtitlePreviewEngine {
     if (!data) return;
 
     const { clientWidth, clientHeight } = this.stage;
+    if (!clientWidth || !clientHeight) return;
     const pictureRatio = this.mediaUrl && this.video.videoHeight ?
       this.video.videoWidth / this.video.videoHeight : ratio;
     const width = Math.min(clientWidth, clientHeight * pictureRatio);

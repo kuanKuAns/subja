@@ -12,12 +12,32 @@ const stages = {
   l4_render: 'L4 导出',
   burn: '硬字幕压制',
 };
-const layerShortNames = {
-  l1_asr: 'L1',
-  l2_segment: 'L2',
-  l3_translate: 'L3',
-  l4_render: 'L4',
+const layerMeta = {
+  l1_asr: ['L1', '识别'],
+  l2_segment: ['L2', '切轴'],
+  l3_translate: ['L3', '翻译'],
+  l4_render: ['L4', '导出'],
 };
+const QC_CODE_LABELS = {
+  SEGMENT_MAPPING: '字幕条数或编号映射不一致',
+  BLANK_LINE_IN_CUE: '译文包含空行',
+  DUPLICATE_ID: '字幕编号重复',
+  TIMESTAMP: '时间戳异常',
+  BEYOND_DURATION: '超出视频总时长',
+  OVERLAP_OR_ORDER: '时间轴重叠或乱序',
+  EMPTY_TEXT: '译文为空',
+  DUPLICATE_TEXT: '与上一条译文重复',
+  ENCODING_OR_CONTROL: '包含异常编码或控制字符',
+  SOURCE_CONTINUATION: '句末未完/承接下文',
+  POSSIBLE_TRUNCATION: '译文可能被截断',
+  TRANSLATION_TIMING: '译文与原文时间轴不一致',
+  NUMBER_MISMATCH: '数字可能不一致',
+  TRANSLATION_OMISSION: '译文偏短/可能漏译',
+  ASR_LONG_GAP_OR_STRETCH: '语音停顿过长或拉长',
+  JAPANESE_SOURCE_REMAINS: '残留日语假名未译',
+  TRANSLATION_WRAPPER: '包含多余原文/译文前缀',
+};
+const MODEL_REQUIRED_MSG = '请先选择或填写翻译模型（可点击“刷新模型”读取本机已安装的 Ollama 模型）';
 const videoPath = /\.(?:mp4|mkv|mov|webm|m4v|avi)$/i;
 const SVG_NS = byId('brand-icon').namespaceURI;
 const THEME_KEY = 'subja_theme';
@@ -71,6 +91,12 @@ const ICONS = {
   expand: [
     ['rect', { x: '3', y: '4', width: '18', height: '16', rx: '3' }],
     ['path', { d: 'M9 4v16M13.5 9.5L16 12l-2.5 2.5' }],
+  ],
+  expandWindow: [
+    ['path', { d: 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3' }],
+  ],
+  collapseWindow: [
+    ['path', { d: 'M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7' }],
   ],
 };
 
@@ -248,6 +274,7 @@ function showView(view) {
   byId('show-workspace').setAttribute('aria-pressed', String(view === 'workspace'));
   byId('show-jobs').setAttribute('aria-pressed', String(view === 'jobs'));
   if (view === 'jobs') {
+    setFullwindow(false);
     byId('video').pause();
     syncStreams();
     refreshJobs();
@@ -347,14 +374,23 @@ function fileRow(entry) {
 
   const actionsWrap = node('div', undefined, 'file-actions');
   if (entry.kind === 'video' || entry.kind === 'srt' || entry.kind === 'work_dir') {
-    actionsWrap.append(iconButton('preview', '打开预览：' + entry.name, action(() => openWorkspace(entry.path)), 'file-action-btn'));
+    const previewBtn = button('预览', action(() => openWorkspace(entry.path)), 'file-text-btn');
+    previewBtn.title = '打开预览：' + entry.name;
+    actionsWrap.append(previewBtn);
   }
   if (entry.kind === 'work_dir') {
-    actionsWrap.append(iconButton('browse', '浏览工作区目录：' + entry.name, action(() => browse(entry.path)), 'file-action-btn'));
+    const browseBtn = button('浏览目录', action(() => browse(entry.path)), 'file-text-btn');
+    browseBtn.title = '浏览工作区目录：' + entry.name;
+    actionsWrap.append(browseBtn);
   }
   if (fillField) {
-    actionsWrap.append(iconButton('toJob', '设为任务输入：' + entry.name, () => fillRunField(fillField, entry.path), 'file-action-btn'));
+    const label = entry.kind === 'json' ? '设为术语表' : '加入任务';
+    const jobBtn = button(label, () => fillRunField(fillField, entry.path), 'file-text-btn');
+    jobBtn.title = label + '：' + entry.name;
+    actionsWrap.append(jobBtn);
   }
+  if (actionsWrap.childElementCount === 1) actionsWrap.classList.add('is-single');
+  row.classList.toggle('has-actions', actionsWrap.childElementCount > 0);
   if (actionsWrap.childElementCount) row.append(actionsWrap);
   return row;
 }
@@ -383,9 +419,29 @@ const dirtyEdits = new Map();
 const editorRows = new Map();
 let activeIndices = [];
 let onlyQc = false;
+let fullwindow = false;
 const engine = new SubtitlePreviewEngine(byId('stage'), byId('video'), byId('subtitle-overlay'), markCurrent);
 
+function setFullwindow(active) {
+  const next = Boolean(active);
+  if (fullwindow === next) return;
+  fullwindow = next;
+  byId('stage-frame').classList.toggle('is-fullwindow', fullwindow);
+  document.body.classList.toggle('is-fullwindow-open', fullwindow);
+  const toggle = byId('toggle-fullwindow');
+  toggle.replaceChildren(
+    svgIcon(fullwindow ? 'collapseWindow' : 'expandWindow'),
+    node('span', fullwindow ? '退出全窗口' : '全窗口'),
+  );
+  toggle.setAttribute('aria-pressed', String(fullwindow));
+  const label = fullwindow ? '退出全窗口（Esc）' : '全窗口预览';
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+  requestAnimationFrame(() => engine.resize());
+}
+
 function setWorkspaceLoaded(loaded) {
+  if (!loaded) setFullwindow(false);
   byId('workspace-empty').hidden = loaded;
   byId('workspace-body').hidden = !loaded;
 }
@@ -464,7 +520,7 @@ async function workspaceAction(handler) {
 function outputTagLabel(path) {
   if (path.endsWith('.zh.srt')) return '中文字幕';
   if (path.endsWith('.bilingual.srt')) return '双语字幕';
-  if (path.endsWith('.ass')) return 'ASS';
+  if (path.endsWith('.ass')) return 'ASS 字幕';
   if (path.endsWith('.subja.mp4')) return '硬字幕视频';
   return '导出文件';
 }
@@ -474,14 +530,19 @@ function displayWorkspace(data) {
   setWorkspaceLoaded(true);
   const baseName = data.target_path.split('/').filter(Boolean).pop() || data.target_path;
   byId('preview-heading').textContent = baseName;
-  byId('workspace-path').textContent = data.work_dir;
 
   byId('layers').replaceChildren(...Object.keys(stages).slice(0, 4).map(key => {
     const layer = data.layers[key];
-    const pill = node('li', layerShortNames[key], 'layer-pill');
+    const [shortCode, shortLabel] = layerMeta[key];
+    const pill = node('li', undefined, 'layer-pill');
     const stateLabel = layer.complete ? '已就绪' : layer.exists ? '未完成' : '未生成';
     if (layer.complete) pill.dataset.tone = 'good';
     else if (layer.exists) pill.dataset.tone = 'warn';
+    const codeRow = node('span', undefined, 'layer-pill-code');
+    const dot = node('span', undefined, 'layer-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    codeRow.append(dot, node('span', shortCode));
+    pill.append(codeRow, node('span', shortLabel, 'layer-pill-label'));
     pill.title = stages[key] + '：' + stateLabel;
     return pill;
   }));
@@ -540,8 +601,9 @@ function applyPreview(data) {
   previewData = data;
   engine.setPreview(data);
   const size = data?.resolution;
-  byId('preview-format').value = data ?
-    size.width + ' × ' + size.height + ' · ' + data.font.name + ' · ' + data.font.scale.toFixed(2) + '×' : '';
+  byId('preview-resolution').value = size ? size.width + ' × ' + size.height : '—';
+  byId('preview-font').value = data?.font ?
+    data.font.name + ' · ' + data.font.scale.toFixed(2) + '×' : '—';
   const stats = data?.stats;
   byId('cue-count').textContent = stats?.cue_count ?? '—';
   byId('two-line-ratio').textContent = stats ? (stats.two_line_ratio * 100).toFixed(1) + '%' : '—';
@@ -560,7 +622,7 @@ async function refreshPreview() {
   stopPreview();
   const status = byId('preview-status');
   if (!workspace?.layers.l3_translate.complete) {
-    status.textContent = workspace ? '等待 L3 译文' : '';
+    status.textContent = workspace ? '等待 L3 翻译完成' : '';
     return;
   }
   const request = new AbortController();
@@ -602,7 +664,10 @@ function displayQc(qc) {
 }
 
 function issueBadge(issue) {
-  return node('li', issue.code + (issue.range ? ' · ' + issue.range : ''));
+  const label = QC_CODE_LABELS[issue.code] ?? issue.code;
+  const badge = node('li', issue.range ? label + '（' + issue.range + '）' : label);
+  badge.title = issue.range ? issue.code + ' · ' + issue.range : issue.code;
+  return badge;
 }
 
 function autoResize(el) {
@@ -629,7 +694,7 @@ function renderEditor() {
   byId('editor-count').textContent = previewData ? visible.length + ' / ' + all.length : '';
   const empty = byId('editor-empty');
   empty.hidden = visible.length > 0;
-  empty.textContent = previewData ? '没有符合当前筛选条件的字幕。' : '打开含 L3 译文的工作区即可逐条校对。';
+  empty.textContent = previewData ? '没有符合当前筛选条件的字幕。' : '打开已完成翻译的工作区即可逐条校对。';
   updateControls();
   requestAnimationFrame(resizeAllCues);
 }
@@ -645,7 +710,7 @@ function subtitleRow(unit) {
   const time = button(formatTimestamp(unit.start_ms) + ' → ' + formatTimestamp(unit.end_ms),
     () => engine.selectUnit(unit), 'cue-time');
   const meta = node('div', undefined, 'cue-head-meta');
-  meta.append(node('span', '已修改', 'dirty-pill'), node('span', '#' + (unit.index + 1), 'cue-index mono'));
+  meta.append(node('span', '已修改', 'dirty-pill'), node('span', '第 ' + (unit.index + 1) + ' 条', 'cue-index mono'));
   head.append(time, meta);
 
   const editor = node('textarea', undefined, 'cue-input');
@@ -881,12 +946,30 @@ function endpointOptions() {
   return values(runForm, [backend === 'ollama' ? 'ollama_url' : 'openai_base_url']);
 }
 
-async function loadModels() {
+function showModelError(message) {
+  const input = runForm.elements.namedItem('model');
+  const errorEl = byId('model-error');
+  input.classList.add('is-invalid');
+  input.setAttribute('aria-invalid', 'true');
+  errorEl.textContent = message;
+  errorEl.hidden = false;
+}
+
+function clearModelError() {
+  const input = runForm.elements.namedItem('model');
+  const errorEl = byId('model-error');
+  input.classList.remove('is-invalid');
+  input.removeAttribute('aria-invalid');
+  errorEl.textContent = '';
+  errorEl.hidden = true;
+}
+
+async function loadModels({ autoFillIfEmpty = false } = {}) {
   modelRequest?.abort();
   const request = new AbortController();
   modelRequest = request;
   const status = byId('models-status');
-  status.textContent = '正在读取模型…';
+  status.textContent = '正在检测本机 Ollama 模型…';
   try {
     const data = await api('/api/ollama/models', { query: endpointOptions(), signal: request.signal });
     if (modelRequest !== request || backend !== 'ollama') return;
@@ -899,16 +982,80 @@ async function loadModels() {
       picker.append(option);
     }
     const model = runForm.elements.namedItem('model');
-    if (!ollamaModelEdited && !model.value && data.configured_model) model.value = data.configured_model;
+    if ((!ollamaModelEdited || autoFillIfEmpty) && !model.value.trim()) {
+      const fallback = data.configured_model || data.models[0] || '';
+      if (fallback) {
+        model.value = fallback;
+        clearModelError();
+      }
+    }
     picker.value = data.models.includes(model.value) ? model.value : '';
-    status.textContent = (data.reachable ? '推荐 ' : (data.error || 'Ollama 不可达') + ' · 推荐 ') +
-      (data.recommended || 'qwen4:35b-a3b');
+    const recommendedNote = data.recommended ? ' · 推荐 ' + data.recommended : '';
+    if (!data.reachable) {
+      status.textContent = 'Ollama 不可达：' + (localizeDoctorText(data.error) || '请确认服务已启动') + recommendedNote;
+    } else if (data.models.length) {
+      status.textContent = '已检测到 ' + data.models.length + ' 个已安装模型' + recommendedNote;
+    } else {
+      status.textContent = '未检测到已安装的 Ollama 模型，请先拉取模型' + (data.recommended ? '（推荐 ' + data.recommended + '）' : '');
+    }
   } catch (error) {
-    if (modelRequest === request && !request.signal.aborted) status.textContent = error.message;
+    if (modelRequest === request && !request.signal.aborted) status.textContent = localizeDoctorText(error.message);
   }
 }
 
 const boolLabel = value => value === true ? '是' : value === false ? '否' : '未知';
+
+function localizeDoctorText(text) {
+  if (!text) return '';
+  const raw = String(text).trim();
+  let match = raw.match(/^Executable not found:\s*(.+?)\.\s*Check the path or PATH\.$/i);
+  if (match) {
+    const target = match[1].trim();
+    return target === '[PATH]' ?
+      '未找到指定的 whisper-cli 可执行文件，请检查环境变量路径或系统 PATH' :
+      '未找到可执行文件 ' + target + '，请检查安装路径或将其加入系统 PATH';
+  }
+  match = raw.match(/^Model file\s+(\S+)\s+not found\.\s*Place it in\s+(.+?)\s+or set\s+\S+\s+or\s+(\S+)\.$/i);
+  if (match) {
+    const [, filename, dir, envVar] = match;
+    const placeHint = dir.includes('[PATH]') ? '默认 models 目录' : dir;
+    return '未找到模型文件 ' + filename + '，请放入 ' + placeHint + '，或设置环境变量 ' + envVar;
+  }
+  match = raw.match(/^Model file not found:\s*(.+?)\.\s*Check\s+(\S+)\.$/i);
+  if (match) {
+    return '未找到指定的模型文件，请检查环境变量 ' + match[2] + ' 对应的文件是否存在';
+  }
+  if (/Set LLAMA_ARG_CACHE_RAM=0 in the Ollama service environment/i.test(raw)) {
+    return '建议在 Ollama 服务环境中设置 LLAMA_ARG_CACHE_RAM=0（避免内存争抢）';
+  }
+  if (/Set --openai-base-url or SUBJA_OPENAI_BASE_URL/i.test(raw)) {
+    return '未配置接口地址（请设置环境变量 SUBJA_OPENAI_BASE_URL 或在任务表单中填写）';
+  }
+  match = raw.match(/^(\S+)\s+requires an HTTP\(S\) base URL without credentials\.$/i);
+  if (match) {
+    return match[1] + ' 需填写有效的网络服务地址，且不能包含账号或密码';
+  }
+  if (/Use the OpenAI endpoint associated with the configured/i.test(raw)) {
+    return '当前已配置环境变量密钥，请使用与之对应的 OpenAI 兼容接口地址';
+  }
+  if (/lacks the subtitles filter/i.test(raw)) {
+    return '当前 FFmpeg 缺少 libass 字幕滤镜，无法压制硬字幕';
+  }
+  match = raw.match(/^(\S+)\s+exited with status\s+(\d+)\.\s*(.*)$/i);
+  if (match) {
+    return match[1] + ' 检测异常（退出码 ' + match[2] + '）' + (match[3] ? '：' + match[3] : '');
+  }
+  if (/connection refused|all connection attempts failed|connecterror/i.test(raw)) {
+    return '无法连接到本地或远程服务（请确认服务已启动且地址端口正确）';
+  }
+  if (/timed?\s*out/i.test(raw)) {
+    return '连接超时（请检查服务状态或网络连通性）';
+  }
+  if (/name or service not known|nodename nor servname|getaddrinfo/i.test(raw)) {
+    return '无法解析服务主机地址（请检查地址拼写）';
+  }
+  return raw;
+}
 
 function credentialSummary(openai) {
   return '密钥已配置 ' + boolLabel(openai?.api_key_configured) +
@@ -937,10 +1084,10 @@ function showDoctorReport(data) {
   for (const [key, label] of Object.entries(labels)) {
     const entry = data[key];
     if (!entry) continue;
-    let details = entry.available ? '可用' : entry.error || '未检测到';
+    let details = entry.available ? '可用' : localizeDoctorText(entry.error) || '未检测到';
     if (key === 'ffmpeg' && entry.available) {
-      details += ' · 字幕滤镜 ' + boolLabel(entry.subtitles_filter);
-      if (entry.filter_error) details += ' · ' + entry.filter_error;
+      details += ' · 字幕滤镜 ' + (entry.subtitles_filter ? '可用' : '不可用');
+      if (entry.filter_error) details += ' · ' + localizeDoctorText(entry.filter_error);
     }
     report.append(doctorCard(label, entry.available ? 'good' : 'warn', details));
   }
@@ -952,17 +1099,25 @@ function showDoctorReport(data) {
       report.append(doctorCard(label, 'muted', credentialSummary(entry)));
       continue;
     }
-    const details = [entry.reachable ? '可达' : '不可达', entry.url, entry.status_code, entry.error, entry.hint];
+    const details = [
+      entry.reachable ? '服务可达' : '服务不可达',
+      entry.url,
+      entry.status_code ? 'HTTP ' + entry.status_code : '',
+      localizeDoctorText(entry.error),
+      localizeDoctorText(entry.hint),
+    ];
     if (key === 'openai') details.push(credentialSummary(entry));
     report.append(doctorCard(label, entry.reachable ? 'good' : 'warn', details.filter(Boolean).join(' · ')));
   }
   if (data.cjk_font?.name) {
-    report.append(doctorCard('CJK 字体', 'good', data.cjk_font.name + ' · ' + data.cjk_font.scale + '×'));
+    report.append(doctorCard('中文字体', 'good', data.cjk_font.name + ' · 缩放 ' + data.cjk_font.scale + '×'));
   }
 
   const whisperMissing = !data.whisper_cli?.available || !data.whisper_model?.available || !data.vad_model?.available;
-  byId('whisper-guide').hidden = !whisperMissing;
   const backendOk = ollamaReady || Boolean(data.openai?.reachable);
+  const guide = byId('whisper-guide');
+  guide.hidden = false;
+  guide.classList.toggle('is-ready', !whisperMissing && backendOk && Boolean(data.ollama?.cache_ram_disabled));
   const coreOk = Boolean(data.ffmpeg?.available && data.ffprobe?.available);
   byId('doctor-dot').dataset.state = coreOk && !whisperMissing && backendOk ? 'good' : 'warn';
 }
@@ -991,6 +1146,7 @@ async function loadDoctor() {
 
 function switchBackend() {
   const model = runForm.elements.namedItem('model');
+  clearModelError();
   modelByBackend[backend] = model.value;
   backend = runForm.elements.namedItem('backend').value;
   model.value = modelByBackend[backend];
@@ -1051,6 +1207,39 @@ function syncStreams() {
   }
 }
 
+function localizeJobError(text) {
+  if (!text) return '';
+  const raw = String(text).trim();
+  if (/Specify a translation model/i.test(raw)) return MODEL_REQUIRED_MSG;
+  if (/Specify an input video or --from-srt/i.test(raw)) return '请选择视频文件或导入已有 SRT 字幕。';
+  if (/--burn requires an existing video file/i.test(raw)) return '压制硬字幕需要指定有效的本地视频文件。';
+  if (/--burn requires a video file with a valid video stream/i.test(raw)) return '该视频文件缺少有效的视频轨，无法压制硬字幕。';
+  const missingInput = raw.match(/^Input file does not exist:\s*(.+)$/i);
+  if (missingInput) return '找不到输入文件：' + missingInput[1];
+  if (/Missing(?: or invalid)? L3 translations/i.test(raw)) return '缺少有效的 L3 翻译结果，请先运行翻译任务。';
+  if (/ASS file is missing/i.test(raw)) return '找不到 ASS 字幕文件，请先导出字幕。';
+  return localizeDoctorText(raw);
+}
+
+function localizeJobMessage(text) {
+  if (!text) return '';
+  const raw = String(text).trim();
+  const map = {
+    'Extracting audio track': '正在提取音频轨…',
+    'Running Whisper speech recognition': '正在运行 Whisper 语音识别…',
+    'ASR ready.': '语音识别已就绪。',
+    'Source cues ready.': '切轴与字幕分段已就绪。',
+    'Subtitles exported.': '字幕已导出。',
+    'Burning hard subtitles': '正在压制硬字幕…',
+    'Video encoded.': '视频压制完成。',
+    'Job cancelled.': '任务已取消。',
+  };
+  if (map[raw]) return map[raw];
+  const batchMatch = raw.match(/^Translating batch\s+(\d+)\/(\d+)/i);
+  if (batchMatch) return '正在翻译第 ' + batchMatch[1] + ' / ' + batchMatch[2] + ' 批…';
+  return raw;
+}
+
 function jobRow(job) {
   const row = node('li', undefined, 'job-card');
   const title = node('div', undefined, 'job-title');
@@ -1095,9 +1284,15 @@ function jobRow(job) {
     row.append(section);
   }
 
-  if (job.message) row.append(node('p', job.message, 'muted job-log'));
+  if (job.message) {
+    const msg = node('p', localizeJobMessage(job.message), 'muted job-log');
+    if (msg.textContent !== job.message) msg.title = job.message;
+    row.append(msg);
+  }
   if (job.error) {
-    const error = node('p', job.error, 'job-log');
+    const localized = localizeJobError(job.error);
+    const error = node('p', localized, 'job-log');
+    if (localized !== job.error) error.title = job.error;
     error.dataset.tone = 'bad';
     row.append(error);
   }
@@ -1221,6 +1416,14 @@ async function submitRun() {
     ...renderFields,
   ];
   const body = { ...values(runForm, fields), ...endpointOptions() };
+  const modelInput = runForm.elements.namedItem('model');
+  if (!modelInput.value.trim()) {
+    showModelError(MODEL_REQUIRED_MSG);
+    modelInput.focus();
+    modelInput.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    return;
+  }
+  clearModelError();
   if (!body.input_path && !body.from_srt) throw new Error('请选择视频或导入 SRT。');
   const submit = byId('run-submit');
   submit.disabled = true;
@@ -1278,6 +1481,7 @@ byId('toggle-work-dirs').addEventListener('change', event => {
   renderFileList();
 });
 byId('refresh-workspace').addEventListener('click', action(() => openWorkspace(workspace.target_path)));
+byId('toggle-fullwindow').addEventListener('click', () => setFullwindow(!fullwindow));
 
 // Typesetting controls & segmented pills
 previewForm.addEventListener('submit', event => event.preventDefault());
@@ -1358,12 +1562,13 @@ byId('copy-whisper-cmd').addEventListener('click', () => {
 });
 
 // Jobs & backend controls
-byId('refresh-models').addEventListener('click', loadModels);
+byId('refresh-models').addEventListener('click', () => loadModels({ autoFillIfEmpty: true }));
 byId('refresh-jobs').addEventListener('click', refreshJobs);
 runForm.elements.namedItem('backend').addEventListener('change', switchBackend);
-runForm.elements.namedItem('ollama_url').addEventListener('change', loadModels);
+runForm.elements.namedItem('ollama_url').addEventListener('change', () => loadModels());
 runForm.elements.namedItem('openai_base_url').addEventListener('change', loadDoctor);
 runForm.elements.namedItem('model').addEventListener('input', event => {
+  if (event.target.value.trim()) clearModelError();
   if (backend !== 'ollama') return;
   ollamaModelEdited = true;
   const picker = byId('ollama-models');
@@ -1372,33 +1577,66 @@ runForm.elements.namedItem('model').addEventListener('input', event => {
 byId('ollama-models').addEventListener('change', event => {
   ollamaModelEdited = true;
   runForm.elements.namedItem('model').value = event.target.value;
+  if (event.target.value.trim()) clearModelError();
 });
 runForm.noValidate = true;
 const setupTips = document.querySelector('#whisper-guide .setup-tips');
 const modelDirectories = [
-  ['Linux', '~/.local/share/subja/models/'],
-  ['macOS', '~/Library/Application Support/subja/models/'],
-  ['Windows', '%LOCALAPPDATA%\\subja\\models\\'],
+  ['Linux', '~/.local/share/subja/models/', ''],
+  ['macOS', '~/Library/Application Support/subja/models/', ''],
+  ['Windows', '%LOCALAPPDATA%\\subja\\models\\', '（单层目录）'],
 ];
+const srtOnlyTip = node('li');
+srtOnlyTip.append(
+  node('code', 'subja'), ' 仅从系统 ', node('code', 'PATH'),
+  '、下方默认模型目录或环境变量自动查找，不会读取其他软件私有路径；若仅导入已有 ',
+  node('code', '.srt'), ' 字幕进行翻译，无需配置 Whisper。',
+);
 const modelTip = node('li');
 modelTip.append(
-  '将 ', node('code', 'whisper-cli'), ' 加入系统 ', node('code', 'PATH'),
-  '，并将 ', node('code', 'ggml-large-v3-turbo.bin'), ' 和 ', node('code', 'ggml-silero-v6.2.0.bin'),
-  ' 放入对应系统的默认自动发现目录，也可通过下方环境变量指定路径。',
+  '如需识别本地视频语音，请将 ', node('code', 'whisper-cli'), ' 加入系统 ', node('code', 'PATH'),
+  '，并将 ', node('code', 'ggml-large-v3-turbo.bin'), ' 与 ', node('code', 'ggml-silero-v6.2.0.bin'),
+  ' 放入对应系统的默认自动发现目录：',
 );
-setupTips.replaceChildren(setupTips.firstElementChild, modelTip, ...modelDirectories.map(([system, path]) => {
-  const tip = node('li', system + '：');
-  tip.append(node('code', path));
-  return tip;
-}));
+const envTip = node('li');
+envTip.append(
+  '也可使用下方环境变量手动指定 Whisper 路径，并顺手配置默认翻译模型（',
+  node('code', 'SUBJA_MODEL'), '）及 Ollama 防内存争抢变量（',
+  node('code', 'LLAMA_ARG_CACHE_RAM=0'), '）。',
+);
+const restartTip = node('li', undefined, 'setup-restart-tip');
+const restartStrong = node('strong');
+restartStrong.append(
+  '重要提醒：修改环境变量或放入模型文件后，不能只刷新浏览器页面，必须停止并重启 ',
+  node('code', 'subja web'), ' 进程（在终端按 ', node('code', 'Ctrl+C'),
+  ' 或结束旧进程后重新启动），重新打开体检才会生效。',
+);
+restartTip.append(restartStrong);
+setupTips.replaceChildren(
+  srtOnlyTip,
+  modelTip,
+  ...modelDirectories.map(([system, path, suffix]) => {
+    const tip = node('li', system + '：');
+    tip.append(node('code', path));
+    if (suffix) tip.append(suffix);
+    return tip;
+  }),
+  envTip,
+  restartTip,
+);
 
 burnForm.noValidate = true;
 runForm.addEventListener('submit', action(submitRun));
 burnForm.addEventListener('submit', action(submitBurn));
 
-// Keyboard shortcuts (Ctrl/Cmd+S save edits, Space play/pause video)
+// Keyboard shortcuts (Esc exit fullwindow, Ctrl/Cmd+S save edits, Space play/pause video)
 window.addEventListener('keydown', event => {
   if (document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape' && fullwindow) {
+    event.preventDefault();
+    setFullwindow(false);
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     if (currentView !== 'workspace') return;
     event.preventDefault();
